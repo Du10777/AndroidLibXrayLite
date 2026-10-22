@@ -124,6 +124,7 @@ func selfTestServer(t *testing.T, mutate bool) (string, func()) {
 			size, _ = strconv.ParseInt(v, 10, 64)
 		}
 		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+		w.Header().Set("Tropa-Gateway", "203.0.113.1")
 		data, _ := io.ReadAll(&tropaPatternReader{limit: size, duration: time.Hour})
 		if mutate {
 			data[70000] ^= 0xff
@@ -160,11 +161,11 @@ func TestSelfTestThroughAForcedOutbound(t *testing.T) {
 	defer inst.Close()
 
 	result := tropaSelfTest(inst, "node", "http://selftest.tropa.internal/?bytes=131072", 5000, 131072)
-	if !result.Verified || !result.Complete || result.Bytes != 131072 || result.Error != "" {
+	if !result.Verified || !result.Complete || result.Bytes != 131072 || result.Error != "" || result.Gateway != "203.0.113.1" {
 		t.Fatalf("%+v", result)
 	}
 	data, _ := json.Marshal(result)
-	if !strings.Contains(string(data), `"verified":true`) {
+	if !strings.Contains(string(data), `"verified":true`) || !strings.Contains(string(data), `"gateway":"203.0.113.1"`) {
 		t.Fatalf("json %s", data)
 	}
 
@@ -277,5 +278,26 @@ func TestNodeCountersReadTheCoreStats(t *testing.T) {
 	}
 	if counters["node"].Down < 131072 || counters["node"].Up <= 0 {
 		t.Fatalf("%+v", counters)
+	}
+}
+
+func TestGatewayHeaderTakesOnlyAPublicIPv4(t *testing.T) {
+	cases := map[string]string{
+		"89.19.220.1":   "89.19.220.1",
+		" 89.19.220.1 ": "89.19.220.1",
+		"10.0.0.1":      "",
+		"192.168.1.1":   "",
+		"127.0.0.1":     "",
+		"169.254.1.1":   "",
+		"224.0.0.1":     "",
+		"0.0.0.0":       "",
+		"2001:db8::1":   "",
+		"router":        "",
+		"":              "",
+	}
+	for in, want := range cases {
+		if got := tropaGateway(in); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
 	}
 }

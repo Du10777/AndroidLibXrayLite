@@ -17,6 +17,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -82,13 +83,29 @@ var errTropaContent = errors.New("unexpected content (not the self-test stream)"
 
 // tropaSelfTestResult is returned to Kotlin as JSON.
 type tropaSelfTestResult struct {
-	Status    int    `json:"status"`
-	LatencyMs int64  `json:"latencyMs"` // until the response headers arrived
-	TotalMs   int64  `json:"totalMs"`   // until the body was read (or the time ran out)
-	Bytes     int64  `json:"bytes"`     // body bytes that matched the stream
-	Verified  bool   `json:"verified"`  // every byte read matched (false also when nothing came)
-	Complete  bool   `json:"complete"`  // maxBytes were read in time
-	Error     string `json:"error,omitempty"`
+	Status    int   `json:"status"`
+	LatencyMs int64 `json:"latencyMs"` // until the response headers arrived
+	TotalMs   int64 `json:"totalMs"`   // until the body was read (or the time ran out)
+	Bytes     int64 `json:"bytes"`     // body bytes that matched the stream
+	Verified  bool  `json:"verified"`  // every byte read matched (false also when nothing came)
+	Complete  bool  `json:"complete"`  // maxBytes were read in time
+	// The node's gateway from its answer (header Tropa-Gateway): the first public router on the node's
+	// way out. The app pings it when the node stops answering from the phone's network.
+	Gateway string `json:"gateway,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+// tropaGatewayHeader names the node's gateway in a self-test answer.
+const tropaGatewayHeader = "Tropa-Gateway"
+
+// tropaGateway keeps a header value only when it is a public IPv4 address.
+func tropaGateway(value string) string {
+	ip := net.ParseIP(strings.TrimSpace(value)).To4()
+	if ip == nil || ip.IsPrivate() || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || !ip.IsGlobalUnicast() {
+		return ""
+	}
+	return ip.String()
 }
 
 // tropaClient sends requests through the running core; with a tag, through that outbound only.
@@ -148,6 +165,7 @@ func tropaSelfTest(inst *core.Instance, tag string, url string, timeoutMs int64,
 	}
 	defer response.Body.Close()
 	result := tropaSelfTestResult{Status: response.StatusCode, LatencyMs: time.Since(start).Milliseconds()}
+	result.Gateway = tropaGateway(response.Header.Get(tropaGatewayHeader))
 	if response.StatusCode != http.StatusOK {
 		result.TotalMs = time.Since(start).Milliseconds()
 		result.Error = fmt.Sprintf("HTTP %d", response.StatusCode)
