@@ -125,6 +125,8 @@ func selfTestServer(t *testing.T, mutate bool) (string, func()) {
 		}
 		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 		w.Header().Set("Tropa-Gateway", "203.0.113.1")
+		w.Header().Set("Tropa-Exit", "%D0%92%D0%B0%D1%80%D1%88%D0%B0%D0%B2%D0%B0")
+		w.Header().Set("X-Other", "not passed on")
 		data, _ := io.ReadAll(&tropaPatternReader{limit: size, duration: time.Hour})
 		if mutate {
 			data[70000] ^= 0xff
@@ -163,6 +165,9 @@ func TestSelfTestThroughAForcedOutbound(t *testing.T) {
 	result := tropaSelfTest(inst, "node", "http://selftest.tropa.internal/?bytes=131072", 5000, 131072)
 	if !result.Verified || !result.Complete || result.Bytes != 131072 || result.Error != "" || result.Gateway != "203.0.113.1" {
 		t.Fatalf("%+v", result)
+	}
+	if result.Tropa["Tropa-Exit"] != "%D0%92%D0%B0%D1%80%D1%88%D0%B0%D0%B2%D0%B0" || result.Tropa["Tropa-Gateway"] != "203.0.113.1" || len(result.Tropa) != 2 {
+		t.Fatalf("tropa headers %+v", result.Tropa)
 	}
 	data, _ := json.Marshal(result)
 	if !strings.Contains(string(data), `"verified":true`) || !strings.Contains(string(data), `"gateway":"203.0.113.1"`) {
@@ -299,5 +304,20 @@ func TestGatewayHeaderTakesOnlyAPublicIPv4(t *testing.T) {
 		if got := tropaGateway(in); got != want {
 			t.Errorf("%q: %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestTropaHeadersTakeOnlyPrintableTropaOnes(t *testing.T) {
+	header := http.Header{}
+	header.Set("Tropa-Exit", " Warsaw ")
+	header.Set("Tropa-Bad", "line\nbreak")
+	header.Set("Tropa-Long", strings.Repeat("x", tropaHeaderValueMax+1))
+	header.Set("Server", "x2c")
+	got := tropaHeaders(header)
+	if len(got) != 1 || got["Tropa-Exit"] != "Warsaw" {
+		t.Fatalf("%+v", got)
+	}
+	if tropaHeaders(http.Header{"Server": {"x2c"}}) != nil {
+		t.Fatal("no Tropa headers must give nil (no JSON field)")
 	}
 }

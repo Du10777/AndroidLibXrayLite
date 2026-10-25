@@ -92,11 +92,50 @@ type tropaSelfTestResult struct {
 	// The node's gateway from its answer (header Tropa-Gateway): the first public router on the node's
 	// way out. The app pings it when the node stops answering from the phone's network.
 	Gateway string `json:"gateway,omitempty"`
-	Error   string `json:"error,omitempty"`
+	// Every Tropa-* header of the answer (the exit's name and whatever the node says about itself
+	// later), so the app reads new ones without a library change.
+	Tropa map[string]string `json:"tropa,omitempty"`
+	Error string            `json:"error,omitempty"`
 }
 
 // tropaGatewayHeader names the node's gateway in a self-test answer.
 const tropaGatewayHeader = "Tropa-Gateway"
+
+// Limits of what tropaHeaders passes on.
+const (
+	tropaHeaderPrefix   = "Tropa-"
+	tropaHeadersMax     = 16
+	tropaHeaderValueMax = 256
+)
+
+// tropaHeaders collects the Tropa-* headers of an answer: printable ASCII values only (a node sends
+// anything else percent-encoded), each up to tropaHeaderValueMax bytes, at most tropaHeadersMax.
+func tropaHeaders(header http.Header) map[string]string {
+	var result map[string]string
+	for name, values := range header {
+		if !strings.HasPrefix(name, tropaHeaderPrefix) || len(values) == 0 || len(result) >= tropaHeadersMax {
+			continue
+		}
+		value := strings.TrimSpace(values[0])
+		if value == "" || len(value) > tropaHeaderValueMax || !tropaPrintable(value) {
+			continue
+		}
+		if result == nil {
+			result = make(map[string]string)
+		}
+		result[name] = value
+	}
+	return result
+}
+
+func tropaPrintable(value string) bool {
+	for i := 0; i < len(value); i++ {
+		if value[i] < 0x20 || value[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
 
 // tropaGateway keeps a header value only when it is a public IPv4 address.
 func tropaGateway(value string) string {
@@ -166,6 +205,7 @@ func tropaSelfTest(inst *core.Instance, tag string, url string, timeoutMs int64,
 	defer response.Body.Close()
 	result := tropaSelfTestResult{Status: response.StatusCode, LatencyMs: time.Since(start).Milliseconds()}
 	result.Gateway = tropaGateway(response.Header.Get(tropaGatewayHeader))
+	result.Tropa = tropaHeaders(response.Header)
 	if response.StatusCode != http.StatusOK {
 		result.TotalMs = time.Since(start).Milliseconds()
 		result.Error = fmt.Sprintf("HTTP %d", response.StatusCode)
