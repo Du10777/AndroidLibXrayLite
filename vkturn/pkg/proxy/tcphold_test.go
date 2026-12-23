@@ -302,6 +302,7 @@ func TestInCookieModeTheWindowOutlivesTheCredential(t *testing.T) {
 
 // The transport reaches the pool from both of its makers and from the bridge.
 func TestTheRelayLegsTransportReachesThePool(t *testing.T) {
+	tropaSkipIfMissing(t, "../../WireGuardBridge/csqtt_bridge.go") // TROPA: no WireGuardBridge/, tools/test.sh in our copy
 	for _, udp := range []bool{false, true} {
 		p := NewProxy(Config{VKLink: "https://vk.ru/call/join/abc123", PeerAddr: "127.0.0.1:1", UseUDP: udp})
 		if got := p.credPool.controlTCP; got == udp {

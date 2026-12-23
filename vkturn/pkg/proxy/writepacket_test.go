@@ -168,6 +168,7 @@ func TestNoChunkingMachineryRemains(t *testing.T) {
 		}
 	}
 
+	tropaSkipIfMissing(t, "../../WireGuardBridge/bridge.go") // TROPA: no WireGuardBridge/ in our copy
 	bridge, err := os.ReadFile("../../WireGuardBridge/bridge.go")
 	if err != nil {
 		t.Fatalf("read bridge.go: %v", err)

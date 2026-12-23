@@ -263,6 +263,7 @@ var (
 // release back on the slot alone would not compile — so the scan's own
 // sabotage is the adapter naming nil, and a refill resetting the record.
 func TestEveryLeaseHolderNamesItsCredential(t *testing.T) {
+	tropaSkipIfMissing(t, "../../WireGuardBridge/csqtt_bridge.go") // TROPA: no WireGuardBridge/, tools/test.sh in our copy
 	code := func(path string) string {
 		src, err := os.ReadFile(path)
 		if err != nil {

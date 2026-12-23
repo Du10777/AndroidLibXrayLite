@@ -85,6 +85,7 @@ func TestAColdPoolsSeedCanFailOverOnlyIfItNamesEveryRelay(t *testing.T) {
 // relay, the bridge's config takes the list, and the seed is built by
 // SeedCreds from it — never as a bare TURNCreds with Address alone.
 func TestTheBridgesHandTheSeedsRelayListToThePool(t *testing.T) {
+	tropaSkipIfMissing(t, "../../WireGuardBridge/bridge.go", "../../WireGuardBridge/csqtt_bridge.go") // TROPA: no WireGuardBridge/, tools/test.sh in our copy
 	read := func(name string) string {
 		t.Helper()
 		b, err := os.ReadFile("../../WireGuardBridge/" + name)
