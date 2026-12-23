@@ -1,7 +1,5 @@
 github.com/andybalholm/brotli v1.2.0 h1:ukwgCxwYrmACq68yiUqwIWnGY0cTPox/M94sVwToPjQ=
 github.com/andybalholm/brotli v1.2.0/go.mod h1:rzTDkvFWvIrjDXZHkuS16NPggd91W3kUSvPlQ1pLaKY=
-github.com/anton48/vk-turn-proxy-ios v0.0.0-20261219070640-1e58d3c5f2fb h1:M09LHzRqojmlqwjHiHc86JwEJn9iQG4B4dBekJ587wg=
-github.com/anton48/vk-turn-proxy-ios v0.0.0-20261219070640-1e58d3c5f2fb/go.mod h1:dIwbejT2H3yis388qmULq8iRAYkjxGOywMw5gRqIVQA=
 github.com/apernet/quic-go v0.61.1-0.20260806010916-184d081eef3e h1:5mgtR5gwIgBKMiGI1QdXldZZ+SNor06Nbu1wCBulQBg=
 github.com/apernet/quic-go v0.61.1-0.20260806010916-184d081eef3e/go.mod h1:x7qxEvX6MCVtDuBKHj3E+88+BtrbEMuAL5qGUKItjW8=
 github.com/bdandy/go-errors v1.2.2 h1:WdFv/oukjTJCLa79UfkGmwX7ZxONAihKu4V0mLIs11Q=

@@ -1,0 +1,2 @@
+# From the upstream .gitattributes: FORK.patch is a generated diff, its whitespace is not ours to fix.
+third_party/speedtest-go/FORK.patch -whitespace

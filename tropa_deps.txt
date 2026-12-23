@@ -1,0 +1,5 @@
+# Tropa: arguments for `go mod edit`, one per line, applied by the app CI (tropa-build.yml)
+# to the upstream go.mod of AndroidLibXrayLite after the overlay and before `go mod tidy`.
+# Empty lines and lines starting with # are skipped. Keep in sync with go.mod of this branch.
+-require=github.com/cacggghp/vk-turn-proxy@v0.0.0-20261219070640-1e58d3c5f2fb
+-replace=github.com/cacggghp/vk-turn-proxy=./vkturn

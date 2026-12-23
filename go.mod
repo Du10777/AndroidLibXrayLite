@@ -77,6 +77,7 @@ require (
 	lukechampine.com/blake3 v1.4.1 // indirect
 )
 
-// Tropa: the VK TURN Proxy core of anton48 (iOS app, build 521 = 1e58d3c), module path of the
-// upstream cacggghp/vk-turn-proxy, code from github.com/anton48/vk-turn-proxy-ios.
-replace github.com/cacggghp/vk-turn-proxy => github.com/anton48/vk-turn-proxy-ios v0.0.0-20261219070640-1e58d3c5f2fb
+// Tropa: the VK TURN Proxy core of anton48 (iOS app, build 521 = 1e58d3c) is kept as our own copy
+// in ./vkturn (module path of the upstream cacggghp/vk-turn-proxy, see vkturn/UPSTREAM.md).
+// The same directives for the CI overlay are in tropa_deps.txt.
+replace github.com/cacggghp/vk-turn-proxy => ./vkturn

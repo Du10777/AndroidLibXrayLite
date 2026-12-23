@@ -1,0 +1,1030 @@
+package proxy
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	neturl "net/url"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	fhttp "github.com/bogdanfinn/fhttp"
+	"github.com/google/uuid"
+)
+
+// ─── Non-anonymous (cookie) cred path ──────────────────────────────────────
+//
+// When VK disables anonymous call join (the 2026-06-24 outage: okcdn
+// vchat.joinConversationByLink rejects every freshly-minted anon token with
+// error.webrtc.auth.anonym_token.not_found), the only known working fallback
+// is a LOGGED-IN VK web session: the user supplies a burner account's
+// `remixsid` cookie, and we mint TURN creds as that authenticated user
+// instead of anonymously.
+//
+// Recipe ported from ildarmaga/pwdtt-client commit 550a6cc:
+//
+//   remixsid → login.vk.com/?act=web_token            → web access_token
+//            → api.vk.com/method/calls.getSettings      → OK.ru public_key
+//            → api.vk.com/method/messages.getCallToken  → authed call token + okcdn base
+//            → okcdn auth.anonymLogin (session_data carries auth_token) → session_key
+//            → okcdn vchat.joinConversationByLink (session_key, NO anonymToken) → turn_server
+//
+// Default OFF — gated by SetVKCookieAuth(true, "remixsid=…") from the bridge,
+// which the iOS app sets only when the user enables cookie auth in Settings
+// and a harvested cookie is present. This trades anonymity for connectivity
+// (see project_vk_turn_proxy_ios.md / progress_june_24_2026…). NOT for the
+// default anonymous flow.
+
+const (
+	vkCookieAppID      = "6287487" // VK_WEB app_id (same as the legacy mint apps)
+	vkCookieAPIVersion = "5.280"
+	vkCookieAppVersion = "1.1"
+	okAppKeyDefault    = "CGMMEJLGDIHBABABA"
+	// vkCookieHost is the VK web domain for the cookie-auth endpoints + Origin/
+	// Referer (login.<host>/?act=web_token, api.<host>/method/{calls.getSettings,
+	// messages.getCallToken}). FLIPPED to vk.ru for VK's vk.com->vk.ru migration
+	// (the anon path already uses api.vk.ru — same backend). One revert point:
+	// set back to "vk.com" if a live VKAuth burner-login test shows vk.ru rejects
+	// a session cookie issued on .vk.com. The cookie harvest already accepts both
+	// .vk.com and .vk.ru domains, so whichever family VK lands the session on works.
+	vkCookieHost = "vk.ru"
+)
+
+// Package-level cookie-auth state, set from the bridge (mirrors the
+// forceLegacyCaptcha pattern). GetVKCreds consults these on fresh fetches.
+var (
+	cookieAuthEnabled atomic.Bool
+	cookieHeaderStore atomic.Value // string — the raw Cookie header, e.g. "remixsid=…"
+	cookieAuthFatal   atomic.Value // string — non-empty when the cookie was rejected/expired (re-login required)
+	cookieLinksStore  atomic.Value // []string — call-link IDs for the multi-relay cookie pool
+
+	cookieMu            sync.Mutex
+	cookieCache         = map[string]*cookieCachedCred{} // linkID -> last successful mint (multi-relay)
+	cookieRelayList     []cookieRelayRef                 // deduped, ordered DISTINCT relay addrs (slot s -> [s])
+	cookieRelaySeen     = map[string]bool{}              // relay-address dedup set
+	cookieDiscoverIdx   int                              // # call links already minted for relay discovery
+	cookieRelayAssigned = map[int]string{}               // slot -> the relay handed to it in this process (stable across refills while no other slot holds it)
+
+	// cookieAssignMu guards cookieRelayAssigned ALONE and is never held across
+	// I/O: the minter takes it for a moment under cookieMu, the pool under
+	// cp.mu (syncMinterLocked → cookieNoteSlotRelay) — never cookieMu, which
+	// the minter holds for the length of its HTTP request (the user's review
+	// of 456: one slow mint held the whole pool for up to the fetch's 30 s).
+	// Lock order: cookieMu → cookieAssignMu and cp.mu → cookieAssignMu; nothing
+	// is taken under cookieAssignMu.
+	cookieAssignMu sync.Mutex
+)
+
+// cookieMintCall asks VK for one call's credential. A variable for the tests (set
+// and read under cookieMu).
+var cookieMintCall = getVKCredsViaCookies
+
+// cookieRequests counts the requests made: whether a mint made any is how a mint that
+// failed is told from one that was held off. Guarded by cookieMu.
+var cookieRequests int
+
+// cookieCachedCred caches one call's minted (multi-relay) cred so both of its
+// relays are served from a single mint until the cred nears expiry.
+type cookieCachedCred struct {
+	creds *TURNCreds // the last VK gave; nil: none yet
+	at    time.Time  // when VK was asked last, whatever came of it (cookieAskAgainFloor)
+	err   error      // what came of it, if nothing did
+}
+
+// askedJustNow: VK was asked for this call a moment ago — whatever it answered, it is
+// not asked again yet.
+func (cc *cookieCachedCred) askedJustNow() bool {
+	return time.Now().Before(cc.askFrom())
+}
+
+// askFrom: the moment from which VK may be asked for this call (the zero time: at any).
+// 🚫 "A credential to go on with" is what the POOL would hand out (credsValid), not one
+// that has not expired: inside its last half hour it is nobody's, and the seconds'
+// floor is for whoever has nothing (a review of 4ba4c87).
+func (cc *cookieCachedCred) askFrom() time.Time {
+	if cc == nil || cc.at.IsZero() {
+		return time.Time{}
+	}
+	if credsValid(cc.creds) {
+		return cc.at.Add(cookieAskAgainFloor)
+	}
+	return cc.at.Add(cookieAskAnewFloor)
+}
+
+// mintHeldOffError: the mint was NOT tried — VK had been asked for the call a moment
+// ago, or the caller's time was over before its turn came. `until` is when it may be
+// tried. 🚫 Not a failed mint: the pool puts a slot whose mint failed out for two minutes
+// (beginMintPauseLocked), and a slot for which nobody asked VK was put out just the same
+// — a start with a network event inside the floor's five seconds lost the second of
+// its two slots to it, and two minutes (a review of 4ba4c87).
+type mintHeldOffError struct {
+	until time.Time
+	err   error // what stands in its stead: the failure VK was asked in vain with, …
+	late  bool  // the caller's time was over (cookieTimeLeft), not the floor's in force
+}
+
+func (e *mintHeldOffError) Error() string { return "not asked again yet: " + e.err.Error() }
+func (e *mintHeldOffError) Unwrap() error { return e.err }
+
+// cookieAskAgainFloor: VK is not asked for the same call again sooner than this
+// behind the last time, however many relays the pool would rather avoid — a network
+// that comes and goes asks at every change. Half a minute is what the pool itself
+// waits behind a second change (cascadePauseDuration).
+const cookieAskAgainFloor = 30 * time.Second
+
+// cookieAskAnewFloor is the floor for a call with no credential to go on with: none was
+// ever given, or the pool hands it out no more. It stops the slots that come one behind
+// another with the same question; a slot it turns away may try when it ends
+// (mintHeldOffError).
+const cookieAskAnewFloor = 5 * time.Second
+
+// cookieLeastTime: with less than this left of a caller's time VK is not asked — a
+// request takes about a second, and one cut short by its caller would stand on record
+// as VK's failure to answer for that call.
+const cookieLeastTime = 2 * time.Second
+
+// cookieAskAgainTimeout bounds such a request: it takes about a second, and while it
+// is out its connection waits and the other slots' mints with it — behind a change of
+// network VK may not answer at all, and there is a credential to fall back on.
+const cookieAskAgainTimeout = 10 * time.Second
+
+// cookieRelayRef pins a distinct TURN relay address to the call link that
+// provides it (used to mint/refresh that relay's cred).
+type cookieRelayRef struct {
+	address string
+	linkID  string
+}
+
+// ErrCookieRejected signals that the logged-in cookie is no longer accepted by
+// VK (expired, invalidated, or incomplete) — re-login is required. It is
+// distinct from a transient network error: GetVKCreds latches it into the
+// cookie-auth fatal state (surfaced via Stats.AuthError) so the extension can
+// stop the tunnel with a clear message instead of spinning on a dead cookie.
+var ErrCookieRejected = errors.New("vk cookie rejected: expired/invalid/incomplete (re-login required)")
+
+// SetVKCookieAuth enables/disables the cookie (logged-in) cred path and sets
+// the Cookie header + the call links (one per relay-cluster — see
+// cookieCredForSlot). Called from bridge.go (wgSetVKCookieAuth). Clears any
+// prior fatal latch + the per-link mint cache — a (re)configure means the app
+// supplied a fresh cookie / changed mode / changed the link set.
+func SetVKCookieAuth(enabled bool, cookieHeader string, links []string) {
+	cookieAuthEnabled.Store(enabled)
+	cookieHeaderStore.Store(strings.TrimSpace(cookieHeader))
+	cookieAuthFatal.Store("")
+	norm := make([]string, 0, len(links))
+	notVK := 0
+	for _, l := range links {
+		// Cookie mode joins VK calls with the signed-in account. A VK
+		// WorkSpace link is not one: its code must never be asked of VK as a
+		// call id (the call list may hold both kinds — the first line decides
+		// the kind when cookie mode is off).
+		if kind, _ := parseCallLink(l); kind != callLinkVK {
+			notVK++
+			continue
+		}
+		if id := cookieLinkID(l); id != "" {
+			norm = append(norm, id)
+		}
+	}
+	if notVK > 0 && enabled {
+		log.Printf("vk: cookie auth: %d of the %d call links are VK WorkSpace links — not used in cookie mode", notVK, len(links))
+	}
+	cookieLinksStore.Store(norm)
+	cookieMu.Lock()
+	cookieCache = map[string]*cookieCachedCred{}
+	cookieRelayList = nil
+	cookieRelaySeen = map[string]bool{}
+	cookieDiscoverIdx = 0
+	cookieAssignMu.Lock()
+	cookieRelayAssigned = map[int]string{}
+	cookieAssignMu.Unlock()
+	cookieMu.Unlock()
+}
+
+// cookieNoteSlotRelay: the pool tells the minter what slot dials now under a
+// TURN override list ("" — nothing): the reservation follows the placement
+// and the re-binding (credPool.syncMinterLocked). The minter records its own
+// pick through it too. Takes cookieAssignMu alone — 🚫 never cookieMu, which
+// the minter holds across its HTTP request (the user's review of 456).
+func cookieNoteSlotRelay(slot int, relay string) {
+	cookieAssignMu.Lock()
+	defer cookieAssignMu.Unlock()
+	if relay == "" {
+		delete(cookieRelayAssigned, slot)
+		return
+	}
+	cookieRelayAssigned[slot] = relay
+}
+
+// cookieAssigned: a copy of the reservations, read under cookieAssignMu for
+// a moment — what the minter decides by (under cookieMu, so two mints never
+// decide at once; the pool's placement re-checks the truth under cp.mu).
+func cookieAssigned() map[int]string {
+	cookieAssignMu.Lock()
+	defer cookieAssignMu.Unlock()
+	out := make(map[int]string, len(cookieRelayAssigned))
+	for s, a := range cookieRelayAssigned {
+		out[s] = a
+	}
+	return out
+}
+
+func cookieLinks() []string {
+	if v, ok := cookieLinksStore.Load().([]string); ok {
+		return v
+	}
+	return nil
+}
+
+// cookieLinkID extracts a bare join-link id from a full URL or an id.
+func cookieLinkID(s string) string {
+	id := strings.TrimSpace(s)
+	if i := strings.LastIndex(id, "join/"); i >= 0 {
+		id = id[i+len("join/"):]
+	}
+	id = strings.TrimRight(id, "/")
+	if i := strings.IndexAny(id, "?#"); i > 0 {
+		id = id[:i]
+	}
+	return id
+}
+
+// cookieCredForSlot returns a SINGLE-relay TURN cred for pool slot `slot`. It
+// discovers the set of DISTINCT relay addresses across the configured call links
+// (minting each call once, and deduping by address), then maps slot s -> the s-th
+// distinct relay. This guarantees no
+// two slots share a (okcdn_userid, relay) bucket (each its own ~10-allocation
+// quota; 2026-06-28 finding), even if okcdn hands overlapping relays across calls
+// or fewer than 2 per call. If there are fewer distinct relays than slot+1, the
+// slot is left unfilled with a clear error (instead of a 486 collision). Mints
+// are cached per link and re-minted near expiry. NO captcha.
+//
+// With a TURN override list (2026-10-19) the slots are made of the LIST
+// instead: slot s → its s-th relay, each its own (okcdn_userid, relay) quota —
+// any VK credential works on any VK relay (measured) — and a list shorter than
+// the slots asked for leaves the rest unfilled, as a short relay set does.
+//
+// `held` (2026-10-20) is what the pool already holds on its OTHER slots —
+// loaded from disk, seeded by the app, minted earlier — and is never handed
+// to this slot: the discovery list knows only this process's mints, and a
+// slot loaded from the previous run (the user's run 9: slot 2 on a relay the
+// mint then returned for slot 8 — one user id, one quota, 486 on the second)
+// or the app's seed are not in it. A slot keeps the relay it was given while
+// no other slot holds it (`cookieRelayAssigned`); the s-th distinct relay is
+// still preferred when it is free, so a pool minted from scratch is shaped
+// as before. Nothing free: the slot is left unfilled, the message says why.
+//
+// `avoid` (the pool's relays whose seats may still be held, or that refused the
+// account) and the slots that hold theirs can cover every relay known here — and then
+// VK is ASKED AGAIN, one call after another, until it names one that is free
+// (cookieAskAgainLocked). 🚫 Not served
+// from the mint of minutes ago: "a call's relays are stable across re-mints" was
+// measured in June 2026 and is over — twenty-seven mints of one account in two days
+// of December named fifty-two relays. A second change of network put both slots'
+// re-mints back on the very relays it had lost, and the tunnel waited 46 and 60 s
+// for their seats; the first one, with nothing in this cache yet, was back in three
+// (a phone, build 519). Asked with none to be had at all as well: behind a change over
+// two calls it is the order of the re-mints that decides whether the last slot finds
+// its relays avoided or held — and a slot left unfilled is out for a mint's pause.
+func cookieCredForSlot(ctx context.Context, slot int, override []string, held []string, avoid []string) (cred *TURNCreds, mintErr error) {
+	ch := vkCookieHeader()
+	if ch == "" {
+		return nil, fmt.Errorf("no VK cookie stored: %w", ErrCookieRejected)
+	}
+	links := cookieLinks()
+	if len(links) == 0 {
+		return nil, fmt.Errorf("cookie auth: no call links configured")
+	}
+	if slot < 0 {
+		slot = 0
+	}
+
+	heldSet := make(map[string]bool, len(held))
+	for _, a := range held {
+		if a != "" {
+			heldSet[a] = true
+		}
+	}
+	// free: not held by another slot of the pool, not handed to another slot
+	// in this process (two mints in flight must not take one relay). The
+	// reservations read under cookieAssignMu (cookieAssigned), the decision
+	// under cookieMu.
+	free := func(addr string) bool {
+		if heldSet[addr] {
+			return false
+		}
+		for s, a := range cookieAssigned() {
+			if a == addr && s != slot {
+				return false
+			}
+		}
+		return true
+	}
+
+	// The list in cookie mode (turnOverride.cookieShape): the FIXED entries
+	// take the slots 0..m-1; `$vkurls` takes every slot from m on — VK's
+	// distinct relays, the discovery below with the slot counted from m.
+	fixed, vkTail := (turnOverride{servers: override}).cookieShape()
+	vslot := slot
+	cookieMu.Lock()
+	defer cookieMu.Unlock()
+	// Which of the two a mint left with nothing is: one that failed, or one held off.
+	// 🚫 Having asked and met the floor is to have failed: a request of its own that
+	// failed has that very floor behind it, and a slot held off by it would ask anew
+	// every five seconds for as long as VK is down. But a mint that asked until its TIME
+	// ran out is not done: the next worker goes on from the call it stopped at (a review
+	// of 88dbeea) — and is as long about it, so that is no hurry either.
+	before := cookieRequests
+	defer func() {
+		var off *mintHeldOffError
+		if errors.As(mintErr, &off) && cookieRequests != before && !off.late {
+			mintErr = off.err
+		}
+	}()
+	if len(override) > 0 {
+		if slot >= len(fixed) && !vkTail {
+			return nil, fmt.Errorf("cookie auth: the TURN override names %d relay(s) — slot %d unfilled (add relays to the list, or lower Connections)", len(fixed), slot)
+		}
+		if slot >= len(fixed) {
+			vslot = slot - len(fixed)
+			for _, a := range fixed {
+				heldSet[a] = true // a fixed entry is a fixed slot's, whoever VK hands it to
+			}
+		}
+	}
+	if len(override) > 0 && slot < len(fixed) {
+		override := fixed
+		// The slot's entry: the one it was given before while the list still
+		// names it and no other slot holds it, else its own index's, else the
+		// first free — never one another slot holds (the user's review of 454:
+		// a list resolved in another order made the index a twin of the slot
+		// whose ten leases sit on that relay). None free: unfilled.
+		relay := ""
+		inList := func(a string) bool {
+			for _, o := range override {
+				if o == a {
+					return true
+				}
+			}
+			return false
+		}
+		// freeIn: free, and a reservation held by a slot BEYOND the list
+		// reserves nothing — that slot dials nothing (the user's review of
+		// 455: the list shrunk, slot 1's old reservation of B kept slot 0's
+		// mint from B).
+		freeIn := func(addr string) bool {
+			if heldSet[addr] {
+				return false
+			}
+			for s, a := range cookieAssigned() {
+				if a == addr && s != slot && s < len(override) {
+					return false
+				}
+			}
+			return true
+		}
+		switch a := cookieAssigned()[slot]; {
+		case a != "" && inList(a) && freeIn(a):
+			relay = a
+		case freeIn(override[slot]):
+			relay = override[slot]
+		default:
+			for _, o := range override {
+				if freeIn(o) {
+					relay = o
+					break
+				}
+			}
+		}
+		if relay == "" {
+			return nil, fmt.Errorf("cookie auth: the TURN override names %d relay(s), every one held by another slot — slot %d unfilled (add relays to the list, or lower Connections)", len(override), slot)
+		}
+		cookieNoteSlotRelay(slot, relay)
+		creds, err := cookieMintCachedLocked(ctx, links[slot%len(links)], ch)
+		if err != nil {
+			// A fixed entry is no relay of any call's: whichever call has a credential
+			// that is good serves it, as this slot's own would.
+			for _, linkID := range links {
+				if cc := cookieCache[linkID]; cc != nil && credsValid(cc.creds) {
+					creds, err = cc.creds, nil
+					break
+				}
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		return &TURNCreds{Username: creds.Username, Password: creds.Password, Address: relay, Addresses: []string{relay}}, nil
+	}
+	byAddr := func(addr string) (cookieRelayRef, bool) {
+		for _, ref := range cookieRelayList {
+			if ref.address == addr {
+				return ref, true
+			}
+		}
+		return cookieRelayRef{}, false
+	}
+	// credFor: a credential the pool will hand out, for addr — its own call's, else
+	// another call's that VK named this address with as well. 🚫 The list keeps ONE call
+	// an address (the first that named it), and that call's credential may be the one
+	// that is over: a second call answered with the same pair and a good credential, and
+	// the slot was turned away with it in the cache (a review of 1ca5a3d).
+	credFor := func(addr string) *TURNCreds {
+		own, _ := byAddr(addr)
+		for _, linkID := range append([]string{own.linkID}, links...) {
+			if cc := cookieCache[linkID]; cc != nil && credsValid(cc.creds) && (linkID == own.linkID || slices.Contains(cc.creds.Addresses, addr)) {
+				return cc.creds
+			}
+		}
+		return nil
+	}
+	// avoid: relays whose quota clock runs in the pool (quarantined) — another
+	// distinct relay is preferred, one of these taken only when nothing else is
+	// free (the user's runs 6–7 of 2026-10-30: a fresh mint onto a relay used
+	// minutes ago parked for the rest of the window).
+	avoidSet := make(map[string]bool, len(avoid))
+	for _, a := range avoid {
+		avoidSet[a] = true
+	}
+	pickWith := func(ok func(string) bool) (cookieRelayRef, bool) {
+		if a, got := cookieAssigned()[slot]; got && ok(a) {
+			if ref, got := byAddr(a); got {
+				return ref, true
+			}
+		}
+		if vslot < len(cookieRelayList) && ok(cookieRelayList[vslot].address) {
+			return cookieRelayList[vslot], true
+		}
+		for _, ref := range cookieRelayList {
+			if ok(ref.address) {
+				return ref, true
+			}
+		}
+		return cookieRelayRef{}, false
+	}
+	pick := func() (cookieRelayRef, bool) {
+		if ref, ok := pickWith(func(a string) bool { return free(a) && !avoidSet[a] }); ok {
+			return ref, true
+		}
+		return pickWith(free)
+	}
+
+	// Discover distinct relays lazily until the slot's own (the s-th) is known
+	// and something is free, or every call link has been minted (no more
+	// relays to find).
+	ref, ok := pick()
+	// 🚫 With a relay in hand the search is for the slot's OWN relay, the s-th — a
+	// preference of shape — and nothing it meets further on takes back what it has: a
+	// call that does not answer, or the caller's time running out, left the slot with
+	// neither and out for two minutes, with a free relay just named (a review of
+	// 88dbeea). Nor is it waited for longer than any request for another relay.
+	// 🚫 In hand is a relay that is free, none to avoid, AND comes with a credential the
+	// pool will hand out. A free relay whose credential is over is a request still to be
+	// made, and may fail: counted as in hand, it cut the search at ten seconds — one
+	// before the next call would have named a good pair — and left the slot with
+	// nothing (a review of 1ca5a3d).
+	// 🚫 And it is ANY such relay, looked for in the order relays are chosen in — not the
+	// one pick() prefers alone: with the preferred one free and its credential over, and
+	// another beside it ready, the search waited its whole time for a call that hung, and
+	// with a second left turned the slot away (a review of 37a2728). ONE question for
+	// every place that asks it: how long to wait for something better, what to take when
+	// the time is out, what to take behind a request that failed.
+	ready := func() (cookieRelayRef, *TURNCreds, bool) {
+		r, got := pickWith(func(a string) bool { return free(a) && !avoidSet[a] && credFor(a) != nil })
+		if !got {
+			return cookieRelayRef{}, nil, false
+		}
+		return r, credFor(r.address), true
+	}
+	inHand := func() bool { _, _, got := ready(); return got }
+	for (len(cookieRelayList) <= vslot || !ok) && cookieDiscoverIdx < len(links) {
+		if err := cookieTimeLeft(ctx); err != nil {
+			if inHand() {
+				break
+			}
+			return nil, err // the call stays one to discover, by whoever comes next
+		}
+		linkID := links[cookieDiscoverIdx]
+		cookieDiscoverIdx++
+		look, done := ctx, func() {}
+		if inHand() {
+			look, done = context.WithTimeout(ctx, cookieAskAgainTimeout)
+		}
+		creds, err := cookieMintCachedLocked(look, linkID, ch)
+		done()
+		// A call did not answer. What is known is not lost by it: a relay in hand; a free
+		// one whose credential is still to be asked for (below); and one the pool avoids
+		// that has a good credential — the next mint would hand that very relay out, so
+		// calling this one failed bought two minutes and nothing else.
+		if err != nil && ok && (!avoidSet[ref.address] || credFor(ref.address) != nil) {
+			log.Printf("vk-cookie: slot %d: looking for a relay of its own, a call did not answer (%v) — it takes one that is known", slot, err)
+			break
+		}
+		if err != nil {
+			// The call used the time up, and another may be asked — one still to be
+			// discovered, or one known that the request for other relays would turn to:
+			// late, the next worker goes on with it (the same rule as below).
+			if late := cookieTimeLeft(ctx); late != nil && slices.ContainsFunc(links, func(l string) bool { return !cookieCache[l].askedJustNow() }) {
+				return nil, late
+			}
+			return nil, err
+		}
+		cookieNoteRelaysLocked(creds, linkID) // (a mint cached before the list knew of it)
+		ref, ok = pick()
+	}
+	// late: a call that might have been asked was not, for want of time — as
+	// cookieTimeLeft says it.
+	var late error
+	if !ok || avoidSet[ref.address] {
+		// From the call this slot's relays come from (two a call), and on.
+		for i := range links {
+			linkID := links[(vslot/2+i)%len(links)]
+			if !cookieCache[linkID].askedJustNow() {
+				if err := cookieTimeLeft(ctx); err != nil {
+					late = err
+				}
+			}
+			// Cut short only with something to fall back on, and that is the relay THIS
+			// mint will hand out — the one picked, with a credential that is good.
+			// 🚫 Not "some free relay with a good credential, one to avoid included":
+			// the pick may be another, whose credential is over, and behind the request
+			// cut at ten seconds a relay to avoid is not what is taken in its place — the
+			// slot was left with nothing a second before the call named a free pair (a
+			// review of d3c5d26).
+			if !cookieAskAgainLocked(ctx, linkID, ch, slot, ok && credFor(ref.address) != nil) {
+				continue
+			}
+			if ref, ok = pick(); ok && !avoidSet[ref.address] {
+				break
+			}
+		}
+	}
+	if !ok {
+		unfilled := fmt.Errorf("cookie auth: only %d distinct TURN relay(s) from %d call link(s), %d held by other slots — slot %d unfilled (add more/different calls, or lower Connections)", len(cookieRelayList), len(links), len(heldSet), slot)
+		var from time.Time // when VK may be asked for the first of the calls: it may name a free relay
+		for i, linkID := range links {
+			if at := cookieCache[linkID].askFrom(); i == 0 || at.Before(from) {
+				from = at
+			}
+		}
+		// 🚫 With nothing to fall back on the call asked first has the mint's whole time,
+		// and may use it up and fail: the calls behind it were not asked then, and the
+		// mint is not done — it is LATE. Called failed, the slot was out for two minutes
+		// beside a call that would have named a free pair in a moment (a review of
+		// 37a2728). The next worker goes on: the call that has just failed is kept from
+		// it by its floor.
+		if late != nil {
+			return nil, &mintHeldOffError{until: time.Now(), late: true, err: unfilled}
+		}
+		return nil, &mintHeldOffError{until: from, err: unfilled}
+	}
+	// 🚫 The same with a relay picked and no credential that is good for it: the only
+	// thing left is to ask its call, and that call is the one this mint has just asked
+	// in vain — its floor stands, and the mint read as one that asked and met the floor:
+	// failed, two minutes, beside a call there was no time for that would have named a
+	// free pair (a review of d3c5d26).
+	if late != nil && credFor(ref.address) == nil {
+		return nil, late
+	}
+	cookieNoteSlotRelay(slot, ref.address) // 🚫 before the request: a slot whose mint fails keeps its relay, and the next one asks another call
+	creds := credFor(ref.address)
+	if creds == nil {
+		// The relay picked has no credential that is good: its call is asked — no longer
+		// than for any better relay while another is in hand — and where VK does not
+		// answer, the relay in hand is as good a seat. 🚫 Not one the pool avoids: it may
+		// have refused the account, and the slot's own relay is tried again in two minutes.
+		look, done := ctx, func() {}
+		if inHand() {
+			look, done = context.WithTimeout(ctx, cookieAskAgainTimeout)
+		}
+		var err error
+		creds, err = cookieMintCachedLocked(look, ref.linkID, ch)
+		done()
+		if err != nil {
+			other, c, got := ready()
+			if !got {
+				return nil, err
+			}
+			ref, creds = other, c
+			cookieNoteSlotRelay(slot, ref.address)
+		}
+	}
+	return &TURNCreds{
+		Username:  creds.Username,
+		Password:  creds.Password,
+		Address:   ref.address,
+		Addresses: []string{ref.address},
+	}, nil
+}
+
+// cookieSeedCred is the app's probe in cookie mode: slot 0's credential as
+// cookieCredForSlot gives it — and with it EVERY relay VK named for that call.
+// cookieCredForSlot cuts a mint to the slot's one relay (a slot IS a relay),
+// so the probe's answer named one relay, the app's seed carried one, and a cold
+// pool had nowhere to go from it without asking VK again — while the mint the
+// probe had just paid for named the others. The list goes back to the app in
+// turn_addresses, returns in seeded_turn.addresses, and the pool makes the
+// further relays slots of the seed's credential (credPool.seedSiblingsLocked).
+// The credential's own relay stands first. The list is taken from the cached
+// mint this very credential came from (its username) — never another call's.
+func cookieSeedCred(ctx context.Context) (*TURNCreds, error) {
+	creds, err := cookieCredForSlot(ctx, 0, nil, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	cookieMu.Lock()
+	defer cookieMu.Unlock()
+	for _, cc := range cookieCache {
+		if cc != nil && cc.creds != nil && cc.creds.Username == creds.Username {
+			creds.Addresses = dedupeAddrs(append([]string{creds.Address}, cc.creds.Addresses...))
+		}
+	}
+	return creds, nil
+}
+
+// cookieNoteRelaysLocked: the relays VK named with a mint of linkID join the list of
+// distinct ones. Caller holds cookieMu.
+func cookieNoteRelaysLocked(creds *TURNCreds, linkID string) {
+	for _, addr := range creds.Addresses {
+		if addr != "" && !cookieRelaySeen[addr] {
+			cookieRelaySeen[addr] = true
+			cookieRelayList = append(cookieRelayList, cookieRelayRef{address: addr, linkID: linkID})
+		}
+	}
+}
+
+// cookieAskAgainLocked asks VK for linkID anew, for slot — every relay known for it is
+// one the pool avoids or another slot's — and reports whether it answered. The new mint takes the cached
+// one's place: a credential is the account's, good on every relay of VK's. Not sooner
+// than cookieAskAgainFloor behind the last time. 🚫 A failure is no failure of the
+// slot's mint by itself, a rejected cookie included: the slot gets what it got before VK
+// was asked at all — a credential on a relay whose seats will be let go, if one is
+// known; a cookie that is dead is told when a credential is really due. Caller holds cookieMu.
+//
+// short: there is a credential to fall back on, and the request is given up after
+// cookieAskAgainTimeout. 🚫 Without one it has the caller's whole time: there is nothing
+// to hurry back to.
+func cookieAskAgainLocked(ctx context.Context, linkID, ch string, slot int, short bool) bool {
+	if cookieCache[linkID].askedJustNow() || cookieTimeLeft(ctx) != nil {
+		return false // 🚫 asked in vain counts as asked: the slots of one change came one after another, each with a request of its own for every call (a review of 346d07d)
+	}
+	log.Printf("vk-cookie: every relay known for slot %d is one to avoid now or another slot's — asking VK for others", slot)
+	if short {
+		var cancel func()
+		ctx, cancel = context.WithTimeout(ctx, cookieAskAgainTimeout)
+		defer cancel()
+	}
+	if _, err := cookieRefreshLocked(ctx, linkID, ch); err != nil {
+		log.Printf("vk-cookie: asked for other relays in vain (%v) — slot %d is left with what is known", err, slot)
+		return false
+	}
+	return true
+}
+
+// cookieRefreshLocked asks VK for linkID — the ONE place that does, for a mint that is
+// due as for one that looks for other relays — and records what came of it: that it
+// was asked, always; the credential and the relays it names TOGETHER, if it answered.
+// 🚫 A failure leaves the credential of before. 🚫 And the relays are not the affair of
+// the caller that looks for them alone: an ordinary renewal named C and D, kept the
+// credential and forgot the relays, and a change of network seconds behind it found
+// nothing but the A and B it had just lost (a review of 346d07d). Caller holds cookieMu.
+//
+// 🚫 A caller whose time is over asks nothing, and nothing is recorded: with three calls
+// hanging the fourth was "asked" on a context that had ended, and the next worker, with
+// all its time, was told that VK does not answer for it (a review of 4ba4c87).
+func cookieRefreshLocked(ctx context.Context, linkID, ch string) (*TURNCreds, error) {
+	if err := cookieTimeLeft(ctx); err != nil {
+		return nil, err
+	}
+	cookieRequests++
+	creds, err := cookieMintCall(ctx, linkID, ch)
+	cc := cookieCache[linkID]
+	if cc == nil {
+		cc = &cookieCachedCred{}
+		cookieCache[linkID] = cc
+	}
+	cc.at, cc.err = time.Now(), err
+	if err != nil {
+		return nil, err
+	}
+	cc.creds = creds
+	cookieNoteRelaysLocked(creds, linkID)
+	return creds, nil
+}
+
+// cookieTimeLeft: nil while the caller has the time a request takes; else the mint is
+// held off — it may be tried at once, by a caller with time of its own.
+func cookieTimeLeft(ctx context.Context) error {
+	err := ctx.Err()
+	if end, ok := ctx.Deadline(); err == nil && ok && time.Until(end) < cookieLeastTime {
+		err = context.DeadlineExceeded
+	}
+	if err == nil {
+		return nil
+	}
+	return &mintHeldOffError{until: time.Now(), late: true, err: fmt.Errorf("its time was over before VK could be asked: %w", err)}
+}
+
+// cookieMintCachedLocked returns the cached (or freshly minted) multi-relay cred
+// for a call link; re-mints when the cached cred nears expiry — unless VK has just
+// failed to answer for that call: then its failure is this mint's too. Caller holds cookieMu.
+func cookieMintCachedLocked(ctx context.Context, linkID, ch string) (*TURNCreds, error) {
+	cc := cookieCache[linkID]
+	if cc == nil || cc.creds == nil || cookieCredStale(cc.creds) {
+		if cc != nil && cc.err != nil && cc.askedJustNow() {
+			return nil, &mintHeldOffError{until: cc.askFrom(), err: cc.err}
+		}
+		return cookieRefreshLocked(ctx, linkID, ch)
+	}
+	return cc.creds, nil
+}
+
+// cookieCredStale reports whether a cached cookie cred is within the pool's
+// expiry buffer of its VK-supplied expiry (encoded in Username) — i.e. it's time
+// to re-mint the call. Unparseable expiry → not stale (let the pool drive refresh).
+func cookieCredStale(creds *TURNCreds) bool {
+	exp, ok := parseCredExpiry(creds.Username)
+	if !ok {
+		return false
+	}
+	return time.Until(exp) < credExpiryBuffer
+}
+
+func vkCookieHeader() string {
+	if v, ok := cookieHeaderStore.Load().(string); ok {
+		return v
+	}
+	return ""
+}
+
+// setCookieAuthFatal / clearCookieAuthFatal / CookieAuthFatalError manage the
+// "cookie is dead" latch that the iOS app reads via Stats.AuthError.
+func setCookieAuthFatal(msg string) { cookieAuthFatal.Store(msg) }
+
+func clearCookieAuthFatal() { cookieAuthFatal.Store("") }
+
+// CookieAuthFatalError returns a non-empty message when cookie auth has hit an
+// unrecoverable rejection (the cookie expired/invalid). The extension surfaces
+// it via GetStats and stops the tunnel with a user-readable message.
+func CookieAuthFatalError() string {
+	if v, ok := cookieAuthFatal.Load().(string); ok {
+		return v
+	}
+	return ""
+}
+
+// GetVKCredsViaCookies is the exported wrapper used by the standalone
+// tools/cookie_test harness (and any caller without its own context).
+func GetVKCredsViaCookies(linkID, cookieHeader string) (*TURNCreds, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return getVKCredsViaCookies(ctx, linkID, cookieHeader)
+}
+
+func getVKCredsViaCookies(ctx context.Context, linkID, cookieHeader string) (*TURNCreds, error) {
+	cookieHeader = strings.TrimSpace(cookieHeader)
+	if cookieHeader == "" {
+		return nil, fmt.Errorf("empty cookie")
+	}
+	joinLink := strings.TrimSpace(linkID)
+	if joinLink == "" {
+		return nil, fmt.Errorf("empty join link")
+	}
+
+	client := newFreshSessionClient()
+	ua := GetSessionUserAgent()
+
+	// doForm POSTs a form-encoded body to a VK/OK endpoint carrying the
+	// logged-in session cookie (and an optional Bearer access token).
+	doForm := func(endpoint string, form neturl.Values, bearer string) (map[string]interface{}, error) {
+		req, err := fhttp.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(form.Encode()))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("User-Agent", ua)
+		req.Header.Set("Accept", "*/*")
+		req.Header.Set("Origin", "https://"+vkCookieHost)
+		req.Header.Set("Referer", "https://"+vkCookieHost+"/")
+		req.Header.Set("Cookie", cookieHeader)
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return nil, err
+		}
+		var out map[string]interface{}
+		if err := json.Unmarshal(body, &out); err != nil {
+			return nil, fmt.Errorf("json: %w body=%s", err, truncForLog(string(body), 200))
+		}
+		if os.Getenv("VK_COOKIE_DEBUG") == "1" {
+			log.Printf("vk-cookie: POST %s -> %s", endpoint, truncForLog(string(body), 400))
+		}
+		return out, nil
+	}
+
+	// Step 1: web_token — exchange the session cookie for a web access token.
+	log.Printf("vk-cookie: web_token...")
+	webResp, err := doForm("https://login."+vkCookieHost+"/?act=web_token",
+		neturl.Values{"version": {"1"}, "app_id": {vkCookieAppID}}, "")
+	if err != nil {
+		return nil, fmt.Errorf("web_token: %w", err)
+	}
+	vkToken, _ := cookieRespStr(webResp, "data", "access_token")
+	if vkToken == "" {
+		// Empty token == the cookie is no longer a valid session (or the
+		// cookie set is incomplete). Wrap ErrCookieRejected so GetVKCreds
+		// latches the fatal "re-login required" state (Stats.AuthError) rather
+		// than spinning. Raw response attached for diagnosis.
+		return nil, fmt.Errorf("%w: web_token empty access_token; resp=%s", ErrCookieRejected, truncRespMap(webResp))
+	}
+
+	// Step 2: calls.getSettings — OK.ru application public_key.
+	settingsResp, err := doForm("https://api."+vkCookieHost+"/method/calls.getSettings",
+		neturl.Values{"v": {vkCookieAPIVersion}}, vkToken)
+	if err != nil {
+		return nil, fmt.Errorf("calls.getSettings: %w", err)
+	}
+	if e := cookieAPIError(settingsResp); e != "" {
+		return nil, fmt.Errorf("calls.getSettings: %s", e)
+	}
+	appKey, _ := cookieRespStr(settingsResp, "response", "settings", "public_key")
+	if appKey == "" {
+		appKey, _ = cookieRespStr(settingsResp, "response", "public_key")
+	}
+	if appKey == "" {
+		appKey = okAppKeyDefault
+	}
+
+	// Step 3: messages.getCallToken — authed call token + okcdn base url.
+	callTokResp, err := doForm("https://api."+vkCookieHost+"/method/messages.getCallToken",
+		neturl.Values{"v": {vkCookieAPIVersion}, "env": {"production"}}, vkToken)
+	if err != nil {
+		return nil, fmt.Errorf("messages.getCallToken: %w", err)
+	}
+	if e := cookieAPIError(callTokResp); e != "" {
+		return nil, fmt.Errorf("messages.getCallToken: %s", e)
+	}
+	authToken, err := cookieRespStr(callTokResp, "response", "token")
+	if err != nil {
+		return nil, fmt.Errorf("messages.getCallToken: no token (resp=%v)", truncRespMap(callTokResp))
+	}
+	apiBaseURL, err := cookieRespStr(callTokResp, "response", "api_base_url")
+	if err != nil {
+		return nil, fmt.Errorf("messages.getCallToken: no api_base_url")
+	}
+	apiBaseURL = strings.TrimRight(apiBaseURL, "/")
+	if !strings.HasSuffix(apiBaseURL, "/fb.do") {
+		apiBaseURL += "/fb.do"
+	}
+
+	// Step 4: OK.ru anonymLogin — session_data carries the authed call token
+	// (this is what distinguishes the logged-in path from the anonymous one).
+	deviceID := uuid.New().String()
+	sessionData, _ := json.Marshal(map[string]interface{}{
+		"version":        3,
+		"device_id":      deviceID,
+		"client_version": vkCookieAppVersion,
+		"client_type":    "SDK_JS",
+		"auth_token":     authToken,
+	})
+	loginResp, err := doForm(apiBaseURL, neturl.Values{
+		"method":          {"auth.anonymLogin"},
+		"application_key": {appKey},
+		"format":          {"JSON"},
+		"session_data":    {string(sessionData)},
+	}, "")
+	if err != nil {
+		return nil, fmt.Errorf("auth.anonymLogin: %w", err)
+	}
+	if e := cookieOKError(loginResp); e != "" {
+		return nil, fmt.Errorf("auth.anonymLogin: %s", e)
+	}
+	sessionKey, err := cookieRespStr(loginResp, "session_key")
+	if err != nil {
+		return nil, fmt.Errorf("auth.anonymLogin: no session_key (resp=%v)", truncRespMap(loginResp))
+	}
+
+	// Step 5: join — TURN creds via session_key (NO anonymToken).
+	joinResp, err := doForm(apiBaseURL, neturl.Values{
+		"method":          {"vchat.joinConversationByLink"},
+		"session_key":     {sessionKey},
+		"application_key": {appKey},
+		"format":          {"JSON"},
+		"joinLink":        {joinLink},
+		"isVideo":         {"false"},
+		"isAudio":         {"false"},
+		"protocolVersion": {"5"},
+		"capabilities":    {"2F7F"},
+	}, "")
+	if err != nil {
+		return nil, fmt.Errorf("join: %w", err)
+	}
+	if e := cookieOKError(joinResp); e != "" {
+		return nil, fmt.Errorf("join: %s", e)
+	}
+	user, err := cookieRespStr(joinResp, "turn_server", "username")
+	if err != nil {
+		return nil, fmt.Errorf("join: no turn_server.username (resp=%v)", truncRespMap(joinResp))
+	}
+	pass, err := cookieRespStr(joinResp, "turn_server", "credential")
+	if err != nil {
+		return nil, fmt.Errorf("join: no turn_server.credential")
+	}
+	addrs := parseTURNAddrsFromResp(joinResp)
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("join: turn_server.urls empty")
+	}
+
+	log.Printf("vk-cookie: SUCCESS user=%s addrs=%v", user, addrs)
+	return &TURNCreds{Username: user, Password: pass, Address: addrs[0], Addresses: addrs}, nil
+}
+
+// ─── small local helpers ───────────────────────────────────────────────────
+
+func cookieRespStr(resp map[string]interface{}, keys ...string) (string, error) {
+	var cur interface{} = resp
+	for _, k := range keys {
+		m, ok := cur.(map[string]interface{})
+		if !ok {
+			return "", fmt.Errorf("expected map at %q, got %T", k, cur)
+		}
+		cur = m[k]
+	}
+	s, ok := cur.(string)
+	if !ok {
+		return "", fmt.Errorf("expected string, got %T", cur)
+	}
+	return s, nil
+}
+
+// cookieAPIError extracts a VK API error ({"error":{"error_code":N,...}}).
+func cookieAPIError(resp map[string]interface{}) string {
+	errObj, ok := resp["error"].(map[string]interface{})
+	if !ok {
+		return ""
+	}
+	code, _ := errObj["error_code"].(float64)
+	msg, _ := errObj["error_msg"].(string)
+	if code == 0 && msg == "" {
+		return ""
+	}
+	return fmt.Sprintf("error_code=%.0f %s", code, msg)
+}
+
+// cookieOKError extracts an OK.ru/okcdn error (top-level {"error_code":N,...}).
+func cookieOKError(resp map[string]interface{}) string {
+	code, ok := resp["error_code"].(float64)
+	if !ok || code == 0 {
+		return ""
+	}
+	msg, _ := resp["error_msg"].(string)
+	return fmt.Sprintf("error_code=%.0f %s", code, msg)
+}
+
+func parseTURNAddrsFromResp(resp map[string]interface{}) []string {
+	ts, ok := resp["turn_server"].(map[string]interface{})
+	if !ok {
+		return nil
+	}
+	urls, ok := ts["urls"].([]interface{})
+	if !ok {
+		return nil
+	}
+	var out []string
+	for _, u := range urls {
+		s, ok := u.(string)
+		if !ok {
+			continue
+		}
+		clean := strings.Split(s, "?")[0]
+		addr := strings.TrimPrefix(strings.TrimPrefix(clean, "turn:"), "turns:")
+		out = append(out, addr)
+	}
+	return out
+}
+
+func truncForLog(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}
+
+func truncRespMap(m map[string]interface{}) string {
+	b, _ := json.Marshal(m)
+	return truncForLog(string(b), 240)
+}
