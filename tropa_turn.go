@@ -36,7 +36,9 @@ type TropaTurnParams struct {
 	UDP                bool                `json:"udp"`                  // UDP to the relays (default TCP: some white lists drop UDP)
 	Relays             []string            `json:"relays"`               // override of the TURN relays, host:port
 	VKHostIPs          map[string][]string `json:"vk_host_ips"`          // pre-resolved VK hosts (name -> IPs), optional
-	BootstrapTimeoutMs int                 `json:"bootstrap_timeout_ms"` // wait for the first live connection, default 120000
+	BootstrapTimeoutMs int                 `json:"bootstrap_timeout_ms"` // wait for the first live connection, default 120000; the time a captcha waits for its answer is not counted
+	CaptchaTimeoutSec  int                 `json:"captcha_timeout_sec"`  // how long a VK captcha waits for TropaTurnSolveCaptcha, default 300
+	TestCaptcha        string              `json:"test_captcha"`         // debug builds only: "redirect" or "image" poses a stand-in captcha at the first okcdn step
 }
 
 // TropaTurnLogSink receives every log line of the proxy (optional; the lines are also kept for
@@ -54,6 +56,7 @@ const (
 	tropaTurnStopTimeout    = 5 * time.Second
 	tropaTurnDefaultBootMs  = 120000
 	tropaTurnMaxDatagram    = 65535
+	tropaTurnDefaultCaptcha = 300
 )
 
 func (p *TropaTurnParams) normalize() error {
@@ -84,6 +87,14 @@ func (p *TropaTurnParams) normalize() error {
 	}
 	if p.BootstrapTimeoutMs <= 0 {
 		p.BootstrapTimeoutMs = tropaTurnDefaultBootMs
+	}
+	if p.CaptchaTimeoutSec <= 0 {
+		p.CaptchaTimeoutSec = tropaTurnDefaultCaptcha
+	}
+	switch p.TestCaptcha {
+	case "", "redirect", "image":
+	default:
+		return fmt.Errorf("test_captcha %q: want redirect or image", p.TestCaptcha)
 	}
 	for _, r := range p.Relays {
 		if _, _, err := net.SplitHostPort(r); err != nil {
@@ -274,6 +285,12 @@ type tropaTurnSession struct {
 	linkSource string // given, cache, new
 	px         *proxy.Proxy
 	started    time.Time
+
+	lastErrKind string                  // captcha, network, quota, server, link, port
+	captcha     *proxy.WorkspaceCaptcha // the captcha waiting for its answer
+	captchaAns  chan tropaTurnAnswer    // where TropaTurnSolveCaptcha puts it
+	captchaSem  chan struct{}           // one captcha at a time
+	test        *tropaTurnTestCaptcha   // the stand-in captcha (test_captcha)
 }
 
 func (s *tropaTurnSession) set(state, errText string) {
@@ -282,6 +299,17 @@ func (s *tropaTurnSession) set(state, errText string) {
 	if errText != "" {
 		s.lastErr = errText
 	}
+	s.mu.Unlock()
+}
+
+// fail sets the state with err as the last error and its kind; where is the phase
+// ("link", "bootstrap") for an error whose type says nothing.
+func (s *tropaTurnSession) fail(state string, err error, where string) {
+	kind := tropaTurnErrKind(err, where)
+	s.mu.Lock()
+	s.state = state
+	s.lastErr = err.Error()
+	s.lastErrKind = kind
 	s.mu.Unlock()
 }
 
@@ -328,17 +356,25 @@ func TropaTurnStart(paramsJSON string) error {
 		tropaTurnCur.shutdown()
 		tropaTurnCur = nil
 	}
+	tropaTurnStartFail.Store(nil)
 	relay, err := newTropaTurnRelay(p.Listen)
 	if err != nil {
-		return fmt.Errorf("tropa-turn listen %s: %w", p.Listen, err)
+		err = fmt.Errorf("tropa-turn listen %s: %w", p.Listen, err)
+		tropaTurnStartFail.Store(&tropaTurnFailure{text: err.Error(), kind: "port"})
+		return err
 	}
 	s := &tropaTurnSession{
-		params:  p,
-		relay:   relay,
-		stop:    make(chan struct{}),
-		ended:   make(chan struct{}),
-		state:   "starting",
-		started: time.Now(),
+		params:     p,
+		relay:      relay,
+		stop:       make(chan struct{}),
+		ended:      make(chan struct{}),
+		state:      "starting",
+		started:    time.Now(),
+		captchaSem: make(chan struct{}, 1),
+	}
+	if err := s.installCaptcha(); err != nil {
+		relay.close()
+		return fmt.Errorf("tropa-turn test_captcha: %w", err)
 	}
 	tropaTurnCur = s
 	go func() {
@@ -360,6 +396,7 @@ func TropaTurnStop() {
 
 func (s *tropaTurnSession) shutdown() {
 	close(s.stop)
+	s.uninstallCaptcha()
 	s.mu.Lock()
 	px := s.px
 	s.mu.Unlock()
@@ -417,25 +454,27 @@ func TropaTurnLogs(after int64) string {
 }
 
 type tropaTurnStatus struct {
-	State          string `json:"state"`
-	Mode           string `json:"mode,omitempty"`
-	Listen         string `json:"listen,omitempty"`
-	LinkReady      bool   `json:"link_ready"`
-	LinkSource     string `json:"link_source,omitempty"`
-	ActiveConns    int32  `json:"active_conns"`
-	TotalConns     int32  `json:"total_conns"`
-	PoolFilled     int32  `json:"pool_filled"`
-	PoolSize       int32  `json:"pool_size"`
-	TxBytes        int64  `json:"tx_bytes"`
-	RxBytes        int64  `json:"rx_bytes"`
-	Reconnects     int64  `json:"reconnects"`
-	UptimeSec      int64  `json:"uptime_sec"`
-	LastError      string `json:"last_error,omitempty"`
-	CaptchaPending bool   `json:"captcha_pending"`
-	QuotaRefusals  int64  `json:"quota_refusals"`
-	UDPUp          int64  `json:"udp_up"`
-	UDPDown        int64  `json:"udp_down"`
-	UDPDropped     int64  `json:"udp_dropped"`
+	State          string                `json:"state"`
+	Mode           string                `json:"mode,omitempty"`
+	Listen         string                `json:"listen,omitempty"`
+	LinkReady      bool                  `json:"link_ready"`
+	LinkSource     string                `json:"link_source,omitempty"`
+	ActiveConns    int32                 `json:"active_conns"`
+	TotalConns     int32                 `json:"total_conns"`
+	PoolFilled     int32                 `json:"pool_filled"`
+	PoolSize       int32                 `json:"pool_size"`
+	TxBytes        int64                 `json:"tx_bytes"`
+	RxBytes        int64                 `json:"rx_bytes"`
+	Reconnects     int64                 `json:"reconnects"`
+	UptimeSec      int64                 `json:"uptime_sec"`
+	LastError      string                `json:"last_error,omitempty"`
+	LastErrorKind  string                `json:"last_error_kind,omitempty"` // captcha, network, quota, server, link, port
+	CaptchaPending bool                  `json:"captcha_pending"`           // a captcha waits for TropaTurnSolveCaptcha
+	Captcha        *tropaTurnCaptchaView `json:"captcha,omitempty"`
+	QuotaRefusals  int64                 `json:"quota_refusals"`
+	UDPUp          int64                 `json:"udp_up"`
+	UDPDown        int64                 `json:"udp_down"`
+	UDPDropped     int64                 `json:"udp_dropped"`
 }
 
 // TropaTurnStatus returns the state as JSON (tropaTurnStatus); {"state":"stopped"} when off.
@@ -444,10 +483,20 @@ func TropaTurnStatus() string {
 	s := tropaTurnCur
 	tropaTurnMu.Unlock()
 	st := tropaTurnStatus{State: "stopped"}
+	if s == nil {
+		if f := tropaTurnStartFail.Load(); f != nil {
+			st.LastError, st.LastErrorKind = f.text, f.kind
+		}
+	}
 	if s != nil {
 		s.mu.Lock()
 		st.State = s.state
 		st.LastError = s.lastErr
+		st.LastErrorKind = s.lastErrKind
+		if c := s.captcha; c != nil {
+			st.CaptchaPending = true
+			st.Captcha = tropaTurnCaptchaViewOf(*c)
+		}
 		st.LinkSource = s.linkSource
 		st.LinkReady = s.linkSource != ""
 		px := s.px
@@ -467,10 +516,12 @@ func TropaTurnStatus() string {
 			st.TxBytes = ps.TxBytes
 			st.RxBytes = ps.RxBytes
 			st.Reconnects = ps.Reconnects
-			st.CaptchaPending = ps.CaptchaImageURL != ""
+			// The legacy path's captcha (not the WorkSpace guest's): no answer is taken for it here.
+			st.CaptchaPending = st.CaptchaPending || ps.CaptchaImageURL != ""
 			st.QuotaRefusals = ps.CredPoolQuotaRefusals
 			if ps.AuthError != "" {
 				st.LastError = ps.AuthError
+				st.LastErrorKind = "server"
 			}
 		}
 	}
@@ -543,7 +594,7 @@ func (s *tropaTurnSession) run() {
 		link, source, err := s.resolveLink(forceNew)
 		if err != nil {
 			tropaTurnLogf("%v", err)
-			s.set("error", err.Error())
+			s.fail("error", err, "link")
 			return
 		}
 		s.mu.Lock()
@@ -565,7 +616,7 @@ func (s *tropaTurnSession) run() {
 				tropaTurnLogf("proxy start: %v", err)
 			}
 		}()
-		err = px.WaitBootstrap(time.Duration(s.params.BootstrapTimeoutMs) * time.Millisecond)
+		err = s.waitBootstrap(px)
 		if s.stopped() {
 			return
 		}
@@ -576,7 +627,7 @@ func (s *tropaTurnSession) run() {
 			return
 		}
 		tropaTurnLogf("bootstrap: %v", err)
-		s.set("error", err.Error())
+		s.fail("error", err, "bootstrap")
 		if source != "cache" {
 			return
 		}

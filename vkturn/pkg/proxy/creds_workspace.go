@@ -182,12 +182,15 @@ func getVKCredsViaWorkspace(code string) (*TURNCreds, error) {
 		"protocolVersion": {"6"},
 		"capabilities":    {"253F"},
 	}
-	resp5, err := workspacePost(workspaceOKEndpoint, "application/x-www-form-urlencoded", []byte(form5.Encode()), g.ua)
+	// TROPA: a captcha goes to the solver and the step is sent again (tropa_captcha.go).
+	resp5, err, refusal := workspaceOKSolving("step5 (vchat.joinConversationByLink)", form5, func(body []byte) (map[string]interface{}, error) {
+		return workspacePost(workspaceOKEndpoint, "application/x-www-form-urlencoded", body, g.ua)
+	})
 	if err != nil {
 		return nil, workspaceStep("step5 (vchat.joinConversationByLink)", err)
 	}
-	if err := okcdnAnswerError(resp5, "step5 (vchat.joinConversationByLink)"); err != nil {
-		return nil, err
+	if refusal != nil {
+		return nil, refusal
 	}
 
 	// Step 6: leave the call — whenever the join answered with a conversation,
@@ -315,12 +318,15 @@ func workspaceGuestSession(name, scope string) (*workspaceGuest, error) {
 		"application_key": {workspaceOKAppKey},
 		"session_data":    {string(sessionData)},
 	}
-	resp4, err := workspacePost(workspaceOKEndpoint, "application/x-www-form-urlencoded", []byte(form4.Encode()), ua)
+	// TROPA: a captcha goes to the solver and the step is sent again (tropa_captcha.go).
+	resp4, err, refusal := workspaceOKSolving("step4 (auth.anonymLogin)", form4, func(body []byte) (map[string]interface{}, error) {
+		return workspacePost(workspaceOKEndpoint, "application/x-www-form-urlencoded", body, ua)
+	})
 	if err != nil {
 		return nil, workspaceStep("step4 (auth.anonymLogin)", err)
 	}
-	if err := okcdnAnswerError(resp4, "step4 (auth.anonymLogin)"); err != nil {
-		return nil, err
+	if refusal != nil {
+		return nil, refusal
 	}
 	sessionKey, _ := extractStrFromResp(resp4, "session_key")
 	if sessionKey == "" {
@@ -391,11 +397,25 @@ type workspaceSessionData struct {
 // workspaceCaptchaError is a captcha asked on the WorkSpace front. It is NOT
 // a CaptchaRequiredError: that one starts the legacy path's solve-and-retry,
 // which has no entry on this front.
-type workspaceCaptchaError struct{ step string }
+//
+// TROPA: it carries the captcha's fields (AsWorkspaceCaptcha) and, when a
+// solver was asked and gave no answer, why (cause: unwrapped — a timeout is
+// context.DeadlineExceeded, a cancel context.Canceled).
+type workspaceCaptchaError struct {
+	step  string
+	info  WorkspaceCaptcha // TROPA
+	cause error            // TROPA
+}
 
 func (e *workspaceCaptchaError) Error() string {
+	if e.cause != nil { // TROPA
+		return "workspace " + e.step + ": a captcha is asked — not answered (" + tropaCaptchaCauseWords(e.cause) + ")"
+	}
 	return "workspace " + e.step + ": a captcha is asked — not solved on this path"
 }
+
+// TROPA
+func (e *workspaceCaptchaError) Unwrap() error { return e.cause }
 
 // ErrWorkspaceCaptcha is what every captcha asked on the WorkSpace front IS
 // (errors.Is) — how a caller outside the package tells one, never by the
@@ -686,7 +706,8 @@ func okcdnAnswerError(resp map[string]interface{}, step string) error {
 	code, _ := codeV.(float64)
 	if int(code) == okcdnCaptchaNeeded {
 		log.Printf("workspace: %s — a captcha answer; its fields: %v", step, workspaceFields(resp))
-		return &workspaceCaptchaError{step: step}
+		tropaLogCaptchaAnswer(step, resp)                                               // TROPA: the live format, values masked
+		return &workspaceCaptchaError{step: step, info: workspaceCaptchaOf(resp, step)} // TROPA: info
 	}
 	msg, _ := resp["error_msg"].(string)
 	return &workspaceRefusal{step: step, service: "okcdn error", code: int(code), theirs: ": " + truncate(msg, 120)}

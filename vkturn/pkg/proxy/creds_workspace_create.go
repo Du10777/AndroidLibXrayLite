@@ -153,7 +153,14 @@ func createWorkspaceCall() (string, error) {
 		"protocolVersion": {"6"},
 		"createJoinLink":  {"true"},
 	}
-	resp, sendings, err := workspacePostCounted(workspaceOKEndpoint, "application/x-www-form-urlencoded", []byte(form.Encode()), g.ua)
+	// TROPA: a captcha goes to the solver and the step is sent again
+	// (tropa_captcha.go); sendings are those of the last sending.
+	sendings := 0
+	resp, err, refusal := workspaceOKSolving(step, form, func(body []byte) (map[string]interface{}, error) {
+		r, n, e := workspacePostCounted(workspaceOKEndpoint, "application/x-www-form-urlencoded", body, g.ua)
+		sendings = n
+		return r, e
+	})
 	if err != nil {
 		// No answer that can be read — and the request may have been TAKEN all
 		// the same: the call made, the creating guest in it. The call's id is
@@ -163,7 +170,7 @@ func createWorkspaceCall() (string, error) {
 		workspaceHangup(convID, g.sessionKey, g.ua)
 		return "", workspaceStep(step, err)
 	}
-	if err := okcdnAnswerError(resp, step); err != nil {
+	if err := refusal; err != nil { // TROPA: was okcdnAnswerError(resp, step)
 		if sendings > 1 {
 			// The refusal answers the REPEAT. The first sending went out and
 			// its answer was lost — it may have made the call, and a repeat

@@ -264,7 +264,9 @@ func GetVKCreds(linkID string, captchaSolver CaptchaSolver, solvedCaptchaSID, so
 	// Read from what the caller handed over, a link or an id (the app's probe
 	// passes its own): parseCallLink is the one reader.
 	if kind, code := parseCallLink(linkID); kind == callLinkWorkspace {
-		return getVKCredsViaWorkspace(code)
+		c, err := getVKCredsViaWorkspace(code)
+		tropaNoteMint(err) // TROPA: what a stuck bootstrap was stuck on
+		return c, err
 	}
 
 	// VK Calls captcha-free path (added 2026-05-17 — see creds_vkcalls.go).
