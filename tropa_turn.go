@@ -39,6 +39,7 @@ type TropaTurnParams struct {
 	BootstrapTimeoutMs int                 `json:"bootstrap_timeout_ms"` // wait for the first live connection, default 120000; the time a captcha waits for its answer is not counted
 	CaptchaTimeoutSec  int                 `json:"captcha_timeout_sec"`  // how long a VK captcha waits for TropaTurnSolveCaptcha, default 300
 	TestCaptcha        string              `json:"test_captcha"`         // debug builds only: "redirect" or "image" poses a stand-in captcha at the first okcdn step
+	ReorderMs          *int                `json:"reorder_ms"`           // downlink reorder buffer: how long a WireGuard packet waits for a missing one, ms; 0 = off; absent = tropaTurnDefaultReorderMs
 }
 
 // TropaTurnLogSink receives every log line of the proxy (optional; the lines are also kept for
@@ -57,6 +58,9 @@ const (
 	tropaTurnDefaultBootMs  = 120000
 	tropaTurnMaxDatagram    = 65535
 	tropaTurnDefaultCaptcha = 300
+	// tropaTurnDefaultReorderMs: the reorder buffer when reorder_ms is absent; task 11 A/B: one TCP
+	// stream 20-62 KB/s off, 150-540 KB/s with 40-200 ms, best mean at 120.
+	tropaTurnDefaultReorderMs = 120
 )
 
 func (p *TropaTurnParams) normalize() error {
@@ -90,6 +94,13 @@ func (p *TropaTurnParams) normalize() error {
 	}
 	if p.CaptchaTimeoutSec <= 0 {
 		p.CaptchaTimeoutSec = tropaTurnDefaultCaptcha
+	}
+	if p.ReorderMs == nil {
+		v := tropaTurnDefaultReorderMs
+		p.ReorderMs = &v
+	}
+	if *p.ReorderMs < 0 || *p.ReorderMs > tropaTurnReorderMaxMs {
+		return fmt.Errorf("reorder_ms %d: want 0..%d", *p.ReorderMs, tropaTurnReorderMaxMs)
 	}
 	switch p.TestCaptcha {
 	case "", "redirect", "image":
@@ -192,17 +203,19 @@ type tropaTurnRelay struct {
 	up   atomic.Int64 // datagrams Xray -> proxy
 	down atomic.Int64 // datagrams proxy -> Xray
 	drop atomic.Int64 // datagrams from Xray while no proxy was attached
+	ro   *tropaTurnReorder
 
 	mu     sync.Mutex // closed vs attach: no wg.Add after close's Wait
 	closed bool
 }
 
-func newTropaTurnRelay(listen string) (*tropaTurnRelay, error) {
+func newTropaTurnRelay(listen string, reorderMs int) (*tropaTurnRelay, error) {
 	pc, err := net.ListenPacket("udp", listen)
 	if err != nil {
 		return nil, err
 	}
 	r := &tropaTurnRelay{pc: pc, done: make(chan struct{})}
+	r.ro = newTropaTurnReorder(reorderMs, r.toXray)
 	r.wg.Add(1)
 	go r.readLoop()
 	return r, nil
@@ -246,13 +259,18 @@ func (r *tropaTurnRelay) attach(pipe tropaTurnPipe) {
 			if err != nil {
 				return
 			}
-			if a := r.peer.Load(); a != nil {
-				if _, err := r.pc.WriteTo(buf[:n], *a); err == nil {
-					r.down.Add(1)
-				}
-			}
+			r.ro.push(buf[:n])
 		}
 	}()
+}
+
+// toXray sends one downlink datagram to the last Xray source address.
+func (r *tropaTurnRelay) toXray(b []byte) {
+	if a := r.peer.Load(); a != nil {
+		if _, err := r.pc.WriteTo(b, *a); err == nil {
+			r.down.Add(1)
+		}
+	}
 }
 
 func (r *tropaTurnRelay) detach() { r.pipe.Store(nil) }
@@ -269,6 +287,7 @@ func (r *tropaTurnRelay) close() {
 	close(r.done)
 	r.pc.Close()
 	r.wg.Wait()
+	r.ro.close()
 }
 
 // ---- the session ---------------------------------------------------------------------------------
@@ -357,7 +376,7 @@ func TropaTurnStart(paramsJSON string) error {
 		tropaTurnCur = nil
 	}
 	tropaTurnStartFail.Store(nil)
-	relay, err := newTropaTurnRelay(p.Listen)
+	relay, err := newTropaTurnRelay(p.Listen, *p.ReorderMs)
 	if err != nil {
 		err = fmt.Errorf("tropa-turn listen %s: %w", p.Listen, err)
 		tropaTurnStartFail.Store(&tropaTurnFailure{text: err.Error(), kind: "port"})
@@ -475,6 +494,12 @@ type tropaTurnStatus struct {
 	UDPUp          int64                 `json:"udp_up"`
 	UDPDown        int64                 `json:"udp_down"`
 	UDPDropped     int64                 `json:"udp_dropped"`
+	ReorderMs      int                   `json:"reorder_ms"`
+	ReorderHeld    int64                 `json:"reorder_held"`     // downlink packets held for a missing one
+	ReorderInOrder int64                 `json:"reorder_in_order"` // held ones released in order when the gap filled
+	ReorderTimeout int64                 `json:"reorder_timeout"`  // held ones released by the timeout or the buffer limit
+	ReorderLate    int64                 `json:"reorder_late"`     // late packets and repeats passed at once
+	ReorderSkipped int64                 `json:"reorder_skipped"`  // counters given up
 }
 
 // TropaTurnStatus returns the state as JSON (tropaTurnStatus); {"state":"stopped"} when off.
@@ -507,6 +532,10 @@ func TropaTurnStatus() string {
 		st.UDPUp = s.relay.up.Load()
 		st.UDPDown = s.relay.down.Load()
 		st.UDPDropped = s.relay.drop.Load()
+		st.ReorderMs = *s.params.ReorderMs
+		ro := &s.relay.ro.st
+		st.ReorderHeld, st.ReorderInOrder, st.ReorderTimeout = ro.held.Load(), ro.inOrder.Load(), ro.timedOut.Load()
+		st.ReorderLate, st.ReorderSkipped = ro.late.Load(), ro.skipped.Load()
 		if px != nil {
 			ps := px.GetStats()
 			st.ActiveConns = ps.ActiveConns

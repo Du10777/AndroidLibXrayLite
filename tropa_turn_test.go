@@ -96,7 +96,7 @@ func freeUDP(t *testing.T) string {
 
 func TestTurnRelayCarriesDatagramsBothWaysAndFreesThePort(t *testing.T) {
 	addr := freeUDP(t)
-	r, err := newTropaTurnRelay(addr)
+	r, err := newTropaTurnRelay(addr, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
