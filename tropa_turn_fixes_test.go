@@ -169,12 +169,12 @@ type fakeCore struct {
 	stopped atomic.Bool
 }
 
-func (c *fakeCore) Start() error                        { return nil }
-func (c *fakeCore) WaitBootstrap(time.Duration) error   { return c.boot }
-func (c *fakeCore) StopWithTimeout(time.Duration)       { c.stopped.Store(true) }
-func (c *fakeCore) GetStats() proxy.Stats               { return proxy.Stats{} }
-func (c *fakeCore) OnPathChange()                       {}
-func (c *fakeCore) OnPathUp()                           {}
+func (c *fakeCore) Start() error                      { return nil }
+func (c *fakeCore) WaitBootstrap(time.Duration) error { return c.boot }
+func (c *fakeCore) StopWithTimeout(time.Duration)     { c.stopped.Store(true) }
+func (c *fakeCore) GetStats() proxy.Stats             { return proxy.Stats{} }
+func (c *fakeCore) OnPathChange()                     {}
+func (c *fakeCore) OnPathUp()                         {}
 func (c *fakeCore) ReceivePacketUntil(done <-chan struct{}, buf []byte) (int, error) {
 	<-done
 	return 0, net.ErrClosed

@@ -136,7 +136,7 @@ func TestTurnRelayCarriesDatagramsBothWaysAndFreesThePort(t *testing.T) {
 	}
 
 	r.close()
-	r.close() // idempotent
+	r.close()               // idempotent
 	r.attach(newFakePipe()) // after close: ignored, no goroutine
 	pc, err := net.ListenPacket("udp", addr)
 	if err != nil {
