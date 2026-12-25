@@ -355,6 +355,10 @@ func tropaNoteMint(err error) {
 	tropaLastMintErr.Store(&err)
 }
 
+// ResetWorkspaceMintError forgets the last mint's failure: a new session of the
+// wrapper must not take the failure of an earlier one for its own.
+func ResetWorkspaceMintError() { tropaNoteMint(nil) }
+
 // LastWorkspaceMintError is the last WorkSpace mint's failure since its last
 // success (nil if none) — what a bootstrap that timed out was stuck on.
 func LastWorkspaceMintError() error {

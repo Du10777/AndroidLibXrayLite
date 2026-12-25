@@ -9,6 +9,8 @@ package libv2ray
 // plain dial).
 
 import (
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +24,7 @@ import (
 	"time"
 
 	"github.com/cacggghp/vk-turn-proxy/pkg/proxy"
+	"golang.org/x/crypto/blake2s"
 )
 
 // TropaTurnParams is the JSON of TropaTurnStart.
@@ -40,6 +43,9 @@ type TropaTurnParams struct {
 	CaptchaTimeoutSec  int                 `json:"captcha_timeout_sec"`  // how long a VK captcha waits for TropaTurnSolveCaptcha, default 300
 	TestCaptcha        string              `json:"test_captcha"`         // debug builds only: "redirect" or "image" poses a stand-in captcha at the first okcdn step
 	ReorderMs          *int                `json:"reorder_ms"`           // downlink reorder buffer: how long a WireGuard packet waits for a missing one, ms; 0 = off; absent = tropaTurnDefaultReorderMs
+	PeerPublicKey      string              `json:"peer_public_key"`      // base64 WireGuard public key of the server peer: the bridge takes a new Xray address only with a handshake initiation whose mac1 is made for this key; empty = any handshake initiation
+
+	mac1Key []byte // HASH("mac1----" || peer key), from PeerPublicKey
 }
 
 // TropaTurnLogSink receives every log line of the proxy (optional; the lines are also kept for
@@ -83,8 +89,21 @@ func (p *TropaTurnParams) normalize() error {
 	if p.Listen == "" {
 		p.Listen = tropaTurnDefaultListen
 	}
-	if _, _, err := net.SplitHostPort(p.Listen); err != nil {
+	host, _, err := net.SplitHostPort(p.Listen)
+	if err != nil {
 		return fmt.Errorf("listen %q: %w", p.Listen, err)
+	}
+	// The bridge carries the WireGuard of the whole bypass: never open it to the network.
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("listen %q: want a loopback IP address", p.Listen)
+	}
+	p.mac1Key = nil
+	if p.PeerPublicKey != "" {
+		k, err := base64.StdEncoding.DecodeString(p.PeerPublicKey)
+		if err != nil || len(k) != 32 {
+			return errors.New("peer_public_key: want a base64 WireGuard key (32 bytes)")
+		}
+		p.mac1Key = tropaTurnMac1Key(k)
 	}
 	if p.CacheDir == "" {
 		return errors.New("cache_dir is empty")
@@ -195,30 +214,80 @@ type tropaTurnPipe interface {
 }
 
 type tropaTurnRelay struct {
-	pc   net.PacketConn
-	peer atomic.Pointer[net.Addr] // the last Xray source address
-	pipe atomic.Pointer[tropaTurnPipe]
-	done chan struct{}
-	wg   sync.WaitGroup
-	up   atomic.Int64 // datagrams Xray -> proxy
-	down atomic.Int64 // datagrams proxy -> Xray
-	drop atomic.Int64 // datagrams from Xray while no proxy was attached
-	ro   *tropaTurnReorder
+	pc      net.PacketConn
+	peer    atomic.Pointer[net.Addr] // the Xray address: set and changed only by a WireGuard handshake initiation
+	mac1Key []byte                   // nil: any handshake initiation is taken (no peer_public_key)
+	pipe    atomic.Pointer[tropaTurnPipe]
+	done    chan struct{}
+	wg      sync.WaitGroup
+	up      atomic.Int64 // datagrams Xray -> proxy
+	down    atomic.Int64 // datagrams proxy -> Xray
+	drop    atomic.Int64 // datagrams from Xray while no proxy was attached
+	foreign atomic.Int64 // datagrams from another address that are not a handshake initiation: dropped
+	ro      *tropaTurnReorder
 
 	mu     sync.Mutex // closed vs attach: no wg.Add after close's Wait
 	closed bool
 }
 
-func newTropaTurnRelay(listen string, reorderMs int) (*tropaTurnRelay, error) {
+func newTropaTurnRelay(listen string, reorderMs int, mac1Key []byte) (*tropaTurnRelay, error) {
 	pc, err := net.ListenPacket("udp", listen)
 	if err != nil {
 		return nil, err
 	}
-	r := &tropaTurnRelay{pc: pc, done: make(chan struct{})}
+	r := &tropaTurnRelay{pc: pc, mac1Key: mac1Key, done: make(chan struct{})}
 	r.ro = newTropaTurnReorder(reorderMs, r.toXray)
 	r.wg.Add(1)
 	go r.readLoop()
 	return r, nil
+}
+
+// WireGuard handshake initiation: type 1, 148 bytes, mac1 over the first 116 (the WireGuard
+// paper, 5.4.2 and 5.4.4).
+const (
+	tropaTurnWGInitLen  = 148
+	tropaTurnWGMac1At   = 116
+	tropaTurnWGMac1Size = 16
+)
+
+// tropaTurnMac1Key is HASH(LABEL_MAC1 || Spub_responder): the key of mac1 for the peer key.
+func tropaTurnMac1Key(peerKey []byte) []byte {
+	h, _ := blake2s.New256(nil)
+	h.Write([]byte("mac1----"))
+	h.Write(peerKey)
+	return h.Sum(nil)
+}
+
+// tropaTurnIsWGInit: b is a WireGuard handshake initiation; with mac1Key, one made for that
+// peer key (only who knows the key can make it; a stray app on the phone does not).
+func tropaTurnIsWGInit(b, mac1Key []byte) bool {
+	if len(b) != tropaTurnWGInitLen || b[0] != 1 || b[1] != 0 || b[2] != 0 || b[3] != 0 {
+		return false
+	}
+	if mac1Key == nil {
+		return true
+	}
+	m, err := blake2s.New128(mac1Key)
+	if err != nil {
+		return false
+	}
+	m.Write(b[:tropaTurnWGMac1At])
+	return subtle.ConstantTimeCompare(m.Sum(nil), b[tropaTurnWGMac1At:tropaTurnWGMac1At+tropaTurnWGMac1Size]) == 1
+}
+
+// admit: a datagram from the pinned Xray address passes; from another address only a
+// handshake initiation passes, and it moves the pin there (Xray restarted on a new port).
+// Anything else — another app on the phone writing to the loopback port — is dropped, so it
+// can neither take the downlink nor push its bytes to the server.
+func (r *tropaTurnRelay) admit(addr net.Addr, b []byte) bool {
+	if cur := r.peer.Load(); cur != nil && (*cur).String() == addr.String() {
+		return true
+	}
+	if !tropaTurnIsWGInit(b, r.mac1Key) {
+		return false
+	}
+	r.peer.Store(&addr)
+	return true
 }
 
 func (r *tropaTurnRelay) readLoop() {
@@ -229,7 +298,10 @@ func (r *tropaTurnRelay) readLoop() {
 		if err != nil {
 			return
 		}
-		r.peer.Store(&addr)
+		if !r.admit(addr, buf[:n]) {
+			r.foreign.Add(1)
+			continue
+		}
 		pp := r.pipe.Load()
 		if pp == nil {
 			r.drop.Add(1)
@@ -264,7 +336,7 @@ func (r *tropaTurnRelay) attach(pipe tropaTurnPipe) {
 	}()
 }
 
-// toXray sends one downlink datagram to the last Xray source address.
+// toXray sends one downlink datagram to the pinned Xray address.
 func (r *tropaTurnRelay) toXray(b []byte) {
 	if a := r.peer.Load(); a != nil {
 		if _, err := r.pc.WriteTo(b, *a); err == nil {
@@ -302,11 +374,12 @@ type tropaTurnSession struct {
 	state      string // starting, link, bootstrap, up, error, stopped
 	lastErr    string
 	linkSource string // given, cache, new
-	px         *proxy.Proxy
+	px         tropaTurnCore
 	started    time.Time
 
 	lastErrKind string                  // captcha, network, quota, server, link, port
 	captcha     *proxy.WorkspaceCaptcha // the captcha waiting for its answer
+	captchaID   int64                   // its id ("captcha.id"): an answer must name it
 	captchaAns  chan tropaTurnAnswer    // where TropaTurnSolveCaptcha puts it
 	captchaSem  chan struct{}           // one captcha at a time
 	test        *tropaTurnTestCaptcha   // the stand-in captcha (test_captcha)
@@ -341,14 +414,44 @@ func (s *tropaTurnSession) stopped() bool {
 	}
 }
 
+// tropaTurnCore is what the wrapper uses of *proxy.Proxy (a fake in tests).
+type tropaTurnCore interface {
+	tropaTurnPipe
+	tropaTurnBooter
+	Start() error
+	StopWithTimeout(timeout time.Duration)
+	GetStats() proxy.Stats
+	OnPathChange()
+	OnPathUp()
+}
+
 var (
+	// tropaTurnLifeMu orders Start and Stop: held while the old session shuts down (up to
+	// ~10 s), so a new one binds the port only after the old one freed it.
+	tropaTurnLifeMu sync.Mutex
+	// tropaTurnMu guards only tropaTurnCur: Status and NetworkChanged take it for a moment
+	// and never wait for a shutdown.
 	tropaTurnMu  sync.Mutex
 	tropaTurnCur *tropaTurnSession
 	// tropaTurnRunner is the session body; tests replace it to stay off the network.
 	tropaTurnRunner = (*tropaTurnSession).run
 	// tropaTurnCreateLink makes a guest WorkSpace call; tests replace it.
 	tropaTurnCreateLink = proxy.CreateWorkspaceCall
+	// tropaTurnResetMint forgets the core's last guest failure; tests count the calls.
+	tropaTurnResetMint = proxy.ResetWorkspaceMintError
+	// tropaTurnNewCore makes the core's proxy; tests replace it.
+	tropaTurnNewCore = func(cfg proxy.Config) tropaTurnCore { return proxy.NewProxy(cfg) }
 )
+
+// tropaTurnTake detaches the current session (Status says stopped from here on); the caller
+// shuts it down without tropaTurnMu.
+func tropaTurnTake() *tropaTurnSession {
+	tropaTurnMu.Lock()
+	defer tropaTurnMu.Unlock()
+	s := tropaTurnCur
+	tropaTurnCur = nil
+	return s
+}
 
 // TropaTurnStart starts the bypass with paramsJSON (TropaTurnParams). It returns as soon as the
 // local UDP address is bound; the link, the creds and the connections come up in the background —
@@ -369,14 +472,16 @@ func TropaTurnStart(paramsJSON string) error {
 		log.SetFlags(log.LstdFlags)
 	})
 
-	tropaTurnMu.Lock()
-	defer tropaTurnMu.Unlock()
-	if tropaTurnCur != nil {
-		tropaTurnCur.shutdown()
-		tropaTurnCur = nil
+	tropaTurnLifeMu.Lock()
+	defer tropaTurnLifeMu.Unlock()
+	if old := tropaTurnTake(); old != nil {
+		old.shutdown()
 	}
 	tropaTurnStartFail.Store(nil)
-	relay, err := newTropaTurnRelay(p.Listen, *p.ReorderMs)
+	// A guest failure of an earlier session (another network, maybe hours ago) says nothing
+	// about this one: without the reset a bootstrap timeout here would take its kind.
+	tropaTurnResetMint()
+	relay, err := newTropaTurnRelay(p.Listen, *p.ReorderMs, p.mac1Key)
 	if err != nil {
 		err = fmt.Errorf("tropa-turn listen %s: %w", p.Listen, err)
 		tropaTurnStartFail.Store(&tropaTurnFailure{text: err.Error(), kind: "port"})
@@ -395,7 +500,9 @@ func TropaTurnStart(paramsJSON string) error {
 		relay.close()
 		return fmt.Errorf("tropa-turn test_captcha: %w", err)
 	}
+	tropaTurnMu.Lock()
 	tropaTurnCur = s
+	tropaTurnMu.Unlock()
 	go func() {
 		defer close(s.ended)
 		tropaTurnRunner(s)
@@ -405,11 +512,10 @@ func TropaTurnStart(paramsJSON string) error {
 
 // TropaTurnStop stops the bypass and frees the local UDP address.
 func TropaTurnStop() {
-	tropaTurnMu.Lock()
-	defer tropaTurnMu.Unlock()
-	if tropaTurnCur != nil {
-		tropaTurnCur.shutdown()
-		tropaTurnCur = nil
+	tropaTurnLifeMu.Lock()
+	defer tropaTurnLifeMu.Unlock()
+	if s := tropaTurnTake(); s != nil {
+		s.shutdown()
 	}
 }
 
@@ -494,6 +600,7 @@ type tropaTurnStatus struct {
 	UDPUp          int64                 `json:"udp_up"`
 	UDPDown        int64                 `json:"udp_down"`
 	UDPDropped     int64                 `json:"udp_dropped"`
+	UDPForeign     int64                 `json:"udp_foreign"` // datagrams from another address than Xray's that are not its handshake: dropped
 	ReorderMs      int                   `json:"reorder_ms"`
 	ReorderHeld    int64                 `json:"reorder_held"`     // downlink packets held for a missing one
 	ReorderInOrder int64                 `json:"reorder_in_order"` // held ones released in order when the gap filled
@@ -520,7 +627,7 @@ func TropaTurnStatus() string {
 		st.LastErrorKind = s.lastErrKind
 		if c := s.captcha; c != nil {
 			st.CaptchaPending = true
-			st.Captcha = tropaTurnCaptchaViewOf(*c)
+			st.Captcha = tropaTurnCaptchaViewOf(*c, s.captchaID)
 		}
 		st.LinkSource = s.linkSource
 		st.LinkReady = s.linkSource != ""
@@ -532,6 +639,7 @@ func TropaTurnStatus() string {
 		st.UDPUp = s.relay.up.Load()
 		st.UDPDown = s.relay.down.Load()
 		st.UDPDropped = s.relay.drop.Load()
+		st.UDPForeign = s.relay.foreign.Load()
 		st.ReorderMs = *s.params.ReorderMs
 		ro := &s.relay.ro.st
 		st.ReorderHeld, st.ReorderInOrder, st.ReorderTimeout = ro.held.Load(), ro.inOrder.Load(), ro.timedOut.Load()
@@ -631,7 +739,7 @@ func (s *tropaTurnSession) run() {
 		s.mu.Unlock()
 		tropaTurnLogf("link: %s; server %s, mode %s, %d conns, listen %s", source, s.params.Server, s.params.Mode, s.params.Conns, s.params.Listen)
 
-		px := proxy.NewProxy(s.params.proxyConfig(link))
+		px := tropaTurnNewCore(s.params.proxyConfig(link))
 		s.mu.Lock()
 		if s.stopped() {
 			s.mu.Unlock()
@@ -657,13 +765,15 @@ func (s *tropaTurnSession) run() {
 		}
 		tropaTurnLogf("bootstrap: %v", err)
 		s.fail("error", err, "bootstrap")
-		if source != "cache" {
-			return
-		}
+		// Stop the core in any case: left running it would go on minting guests (spending
+		// VK's quota, posing captchas) with no relay attached, until the next Start.
 		px.StopWithTimeout(tropaTurnStopTimeout)
 		s.mu.Lock()
 		s.px = nil
 		s.mu.Unlock()
+		if source != "cache" {
+			return
+		}
 		forceNew = true
 	}
 }

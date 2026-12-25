@@ -26,6 +26,16 @@ func turnStatus(t *testing.T) tropaTurnStatus {
 	return st
 }
 
+// capID is the id of the captcha the status shows.
+func capID(t *testing.T) int64 {
+	t.Helper()
+	c := turnStatus(t).Captcha
+	if c == nil {
+		t.Fatalf("no captcha in the status %s", TropaTurnStatus())
+	}
+	return c.ID
+}
+
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -90,7 +100,7 @@ func TestTurnCaptchaStatusAndAnswer(t *testing.T) {
 		}
 		return "https://calls.myteam.mail.ru/join/abc", nil
 	})
-	if err := TropaTurnSolveCaptcha("early"); err == nil {
+	if err := TropaTurnSolveCaptcha(1, "early"); err == nil {
 		t.Error("an answer with nothing running was taken")
 	}
 	startTurn(t, "")
@@ -99,10 +109,11 @@ func TestTurnCaptchaStatusAndAnswer(t *testing.T) {
 	if st.State != "link" || st.Captcha == nil || st.Captcha.Kind != "redirect" || st.Captcha.URL != "https://id.vk.ru/not_robot_captcha?x=1" || st.Captcha.Step != "step4 (auth.anonymLogin)" {
 		t.Fatalf("status %+v / %+v", st, st.Captcha)
 	}
-	if err := TropaTurnSolveCaptcha("   "); err == nil {
+	if err := TropaTurnSolveCaptcha(capID(t), "   "); err == nil {
 		t.Error("an empty answer was taken")
 	}
-	if err := TropaTurnSolveCaptcha("TOKEN"); err != nil {
+	answered := capID(t)
+	if err := TropaTurnSolveCaptcha(answered, "TOKEN"); err != nil {
 		t.Fatal(err)
 	}
 	if a := <-got; a.SuccessToken != "TOKEN" || a.Key != "" {
@@ -113,7 +124,7 @@ func TestTurnCaptchaStatusAndAnswer(t *testing.T) {
 	if st.CaptchaPending || st.Captcha != nil {
 		t.Errorf("the captcha is still shown: %+v", st)
 	}
-	if err := TropaTurnSolveCaptcha("again"); !errors.Is(err, errTropaTurnNoCaptcha) {
+	if err := TropaTurnSolveCaptcha(answered, "again"); !errors.Is(err, errTropaTurnNoCaptcha) {
 		t.Errorf("a second answer: %v", err)
 	}
 }
@@ -131,7 +142,7 @@ func TestTurnCaptchaImageAnswerIsTheKey(t *testing.T) {
 	if c := turnStatus(t).Captcha; c == nil || c.Kind != "image" || c.Image == "" || c.URL != "" {
 		t.Fatalf("captcha %+v", c)
 	}
-	_ = TropaTurnSolveCaptcha("q7x2")
+	_ = TropaTurnSolveCaptcha(capID(t), "q7x2")
 	if a := <-got; a.Key != "q7x2" || a.SuccessToken != "" {
 		t.Errorf("the core got %+v", a)
 	}
@@ -161,7 +172,7 @@ func TestTurnCaptchaRefused(t *testing.T) {
 	})
 	startTurn(t, "")
 	waitFor(t, "the captcha", func() bool { return turnStatus(t).CaptchaPending })
-	if err := TropaTurnRefuseCaptcha(); err != nil {
+	if err := TropaTurnRefuseCaptcha(capID(t)); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-res; !errors.Is(err, ErrTropaTurnCaptchaRefused) || !errors.Is(err, proxy.ErrWorkspaceCaptcha) {
@@ -219,7 +230,7 @@ func TestTurnCaptchaOneAtATime(t *testing.T) {
 	startTurn(t, "")
 	for i := 0; i < 2; i++ {
 		waitFor(t, "a captcha", func() bool { return turnStatus(t).CaptchaPending })
-		if err := TropaTurnSolveCaptcha(fmt.Sprint("T", i)); err != nil {
+		if err := TropaTurnSolveCaptcha(capID(t), fmt.Sprint("T", i)); err != nil {
 			t.Fatalf("answer %d: %v", i, err)
 		}
 	}
@@ -372,7 +383,7 @@ func TestTurnTestCaptchaRedirect(t *testing.T) {
 	if check.Response.Status != "OK" || check.Response.SuccessToken == "" {
 		t.Fatalf("check answered %+v", check)
 	}
-	if err := TropaTurnSolveCaptcha(check.Response.SuccessToken); err != nil {
+	if err := TropaTurnSolveCaptcha(capID(t), check.Response.SuccessToken); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "up", func() bool { return turnStatus(t).State == "up" })
@@ -407,7 +418,7 @@ func TestTurnTestCaptchaImage(t *testing.T) {
 			if right {
 				answer = tropaTurnLive.Load().test.text
 			}
-			_ = TropaTurnSolveCaptcha(answer)
+			_ = TropaTurnSolveCaptcha(c.ID, answer)
 			if right {
 				waitFor(t, "up", func() bool { return turnStatus(t).State == "up" })
 			} else {

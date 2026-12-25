@@ -223,7 +223,7 @@ func TestReorderConcurrentTimerAndPush(t *testing.T) {
 
 func TestTurnRelayReordersDownlink(t *testing.T) {
 	addr := freeUDP(t)
-	r, err := newTropaTurnRelay(addr, 5000)
+	r, err := newTropaTurnRelay(addr, 5000, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +235,7 @@ func TestTurnRelayReordersDownlink(t *testing.T) {
 	defer c.Close()
 	f := newFakePipe()
 	r.attach(f)
-	c.Write([]byte{1, 0, 0, 0, 'h'}) // Xray's handshake sets the peer address
+	c.Write(wgInit(nil)) // Xray's handshake sets the peer address
 	<-f.sent
 	for _, k := range []uint64{0, 2, 1} {
 		f.recv <- wgData(9, k)

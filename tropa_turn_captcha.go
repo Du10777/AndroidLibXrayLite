@@ -34,6 +34,12 @@ var (
 	ErrTropaTurnCaptchaRefused = errors.New("the captcha was refused")
 	errTropaTurnNoSession      = errors.New("tropa-turn is not running")
 	errTropaTurnNoCaptcha      = errors.New("no captcha is waiting for an answer")
+	// errTropaTurnOtherCaptcha: the answer names a captcha that is gone (timed out or
+	// answered); another one waits now and keeps its tries.
+	errTropaTurnOtherCaptcha = errors.New("the answer is for another captcha")
+
+	// tropaTurnCaptchaSeq numbers the captchas of the process: "captcha.id" of the status.
+	tropaTurnCaptchaSeq atomic.Int64
 
 	// tropaTurnLive is the running session for the core's solver: read without tropaTurnMu,
 	// which a Stop holds while it waits for the session to end.
@@ -53,14 +59,15 @@ type tropaTurnAnswer struct {
 
 // tropaTurnCaptchaView is "captcha" of TropaTurnStatus.
 type tropaTurnCaptchaView struct {
+	ID    int64  `json:"id"`              // pass it to TropaTurnSolveCaptcha / TropaTurnRefuseCaptcha
 	Kind  string `json:"kind"`            // redirect (a page to open) or image (a picture and a text field)
 	URL   string `json:"url,omitempty"`   // redirect: the page; the answer is success_token of its captchaNotRobot.check
 	Image string `json:"image,omitempty"` // image: the picture's URL; the answer is its text
 	Step  string `json:"step"`            // the core's step that met it
 }
 
-func tropaTurnCaptchaViewOf(c proxy.WorkspaceCaptcha) *tropaTurnCaptchaView {
-	v := &tropaTurnCaptchaView{Kind: c.Kind(), Step: c.Step}
+func tropaTurnCaptchaViewOf(c proxy.WorkspaceCaptcha, id int64) *tropaTurnCaptchaView {
+	v := &tropaTurnCaptchaView{ID: id, Kind: c.Kind(), Step: c.Step}
 	switch v.Kind {
 	case "redirect":
 		v.URL = c.RedirectURI
@@ -70,29 +77,34 @@ func tropaTurnCaptchaViewOf(c proxy.WorkspaceCaptcha) *tropaTurnCaptchaView {
 	return v
 }
 
-// TropaTurnSolveCaptcha answers the captcha in TropaTurnStatus: success_token of
-// captchaNotRobot.check for kind redirect, the picture's text for kind image.
-func TropaTurnSolveCaptcha(answer string) error {
+// TropaTurnSolveCaptcha answers the captcha id ("captcha.id" of TropaTurnStatus):
+// success_token of captchaNotRobot.check for kind redirect, the picture's text for kind image.
+// An answer to a captcha that is gone is refused and does not reach the one waiting now.
+func TropaTurnSolveCaptcha(id int64, answer string) error {
 	answer = strings.TrimSpace(answer)
 	if answer == "" {
 		return errors.New("the answer is empty")
 	}
-	return tropaTurnAnswerCaptcha(tropaTurnAnswer{text: answer})
+	return tropaTurnAnswerCaptcha(id, tropaTurnAnswer{text: answer})
 }
 
-// TropaTurnRefuseCaptcha gives the captcha up: the step fails as a captcha (last_error_kind
-// captcha) and the core tries again later with a new guest.
-func TropaTurnRefuseCaptcha() error {
-	return tropaTurnAnswerCaptcha(tropaTurnAnswer{refused: true})
+// TropaTurnRefuseCaptcha gives the captcha id up: the step fails as a captcha
+// (last_error_kind captcha) and the core tries again later with a new guest.
+func TropaTurnRefuseCaptcha(id int64) error {
+	return tropaTurnAnswerCaptcha(id, tropaTurnAnswer{refused: true})
 }
 
-func tropaTurnAnswerCaptcha(a tropaTurnAnswer) error {
+func tropaTurnAnswerCaptcha(id int64, a tropaTurnAnswer) error {
 	s := tropaTurnLive.Load()
 	if s == nil {
 		return errTropaTurnNoSession
 	}
 	s.mu.Lock()
 	ch := s.captchaAns
+	if ch != nil && s.captchaID != id {
+		s.mu.Unlock()
+		return errTropaTurnOtherCaptcha
+	}
 	if ch != nil {
 		// Answered: the status stops showing it at once, not when the solver wakes.
 		s.captcha, s.captchaAns = nil, nil
@@ -127,7 +139,7 @@ func (s *tropaTurnSession) solveCaptcha(ctx context.Context, c proxy.WorkspaceCa
 
 	ch := make(chan tropaTurnAnswer, 1)
 	s.mu.Lock()
-	s.captcha, s.captchaAns = &c, ch
+	s.captcha, s.captchaAns, s.captchaID = &c, ch, tropaTurnCaptchaSeq.Add(1)
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()

@@ -96,7 +96,7 @@ func freeUDP(t *testing.T) string {
 
 func TestTurnRelayCarriesDatagramsBothWaysAndFreesThePort(t *testing.T) {
 	addr := freeUDP(t)
-	r, err := newTropaTurnRelay(addr, 0)
+	r, err := newTropaTurnRelay(addr, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestTurnRelayCarriesDatagramsBothWaysAndFreesThePort(t *testing.T) {
 	defer c.Close()
 
 	// No pipe yet: dropped, counted.
-	c.Write([]byte("early"))
+	c.Write(wgInit(nil))
 	deadline := time.Now().Add(2 * time.Second)
 	for r.drop.Load() == 0 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
@@ -118,10 +118,10 @@ func TestTurnRelayCarriesDatagramsBothWaysAndFreesThePort(t *testing.T) {
 
 	f := newFakePipe()
 	r.attach(f)
-	c.Write([]byte("wg-handshake"))
+	c.Write([]byte("wg-data")) // from the pinned address: anything passes
 	select {
 	case b := <-f.sent:
-		if string(b) != "wg-handshake" {
+		if string(b) != "wg-data" {
 			t.Fatalf("up: %q", b)
 		}
 	case <-time.After(2 * time.Second):
