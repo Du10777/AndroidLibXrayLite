@@ -24,6 +24,10 @@ import (
 	corenet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/proxy"
+	"github.com/xtls/xray-core/proxy/wireguard"
 )
 
 const (
@@ -148,6 +152,40 @@ func tropaGateway(value string) string {
 }
 
 // tropaClient sends requests through the running core; with a tag, through that outbound only.
+// tropaWireGuardTarget gives a WireGuard outbound an address instead of a name. Xray's WireGuard
+// outbound resolves a name target inside its own tunnel (gVisor netstack, DNS 1.1.1.1), past the
+// core's DNS and its static hosts: the server's resolver does not know selftest.tropa.internal,
+// the dial fails and the caller sees "io: read/write on closed pipe". Resolved here by the core's
+// DNS (its hosts give the name an address), the request carries the name in its Host header, and
+// the server's WireGuard inbound sniffs it and routes it to its self-test. Other outbounds (VLESS
+// and the like) keep the name: the node resolves it. Without an address the target is unchanged.
+func tropaWireGuardTarget(inst *core.Instance, tag string, dest corenet.Destination) corenet.Destination {
+	if !dest.Address.Family().IsDomain() {
+		return dest
+	}
+	manager, ok := inst.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	if !ok || manager == nil {
+		return dest
+	}
+	getter, ok := manager.GetHandler(tag).(proxy.GetOutbound)
+	if !ok {
+		return dest
+	}
+	if _, wg := getter.GetOutbound().(*wireguard.Handler); !wg {
+		return dest
+	}
+	client, ok := inst.GetFeature(dns.ClientType()).(dns.Client)
+	if !ok || client == nil {
+		return dest
+	}
+	ips, _, err := client.LookupIP(dest.Address.Domain(), dns.IPOption{IPv4Enable: true, IPv6Enable: true})
+	if err != nil || len(ips) == 0 {
+		return dest
+	}
+	dest.Address = corenet.IPAddress(ips[0])
+	return dest
+}
+
 func tropaClient(inst *core.Instance, tag string, timeout time.Duration) (*http.Client, *http.Transport) {
 	transport := &http.Transport{
 		DisableKeepAlives:   true,
@@ -159,6 +197,7 @@ func tropaClient(inst *core.Instance, tag string, timeout time.Duration) (*http.
 			}
 			if tag != "" {
 				ctx = session.SetForcedOutboundTagToContext(ctx, tag)
+				dest = tropaWireGuardTarget(inst, tag, dest)
 			}
 			return core.Dial(ctx, inst, dest)
 		},
