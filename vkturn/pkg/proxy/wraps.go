@@ -68,7 +68,7 @@ func (w *wrapConn) HeaderLen() int                              { return wrapHea
 // WriteClientID writes the free-turn-proxy Client-ID record — [1B len | id
 // bytes] (id truncated to 255) — as the FIRST DTLS application record after the
 // handshake. The server ALWAYS reads exactly one such record (its -clients-file
-// flag only toggles the allowlist check); omitting it desyncs the stream. Call
+// flag only toggles the client-list check); omitting it desyncs the stream. Call
 // once per stream, immediately after the DTLS handshake completes, before any
 // tunnel payload.
 func WriteClientID(conn net.Conn, clientID string) error {

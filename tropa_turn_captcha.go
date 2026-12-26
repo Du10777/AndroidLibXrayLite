@@ -1,6 +1,6 @@
 package libv2ray
 
-// Tropa: the VK captcha of the white-list bypass. The core (vkturn, tropa_captcha.go) hands a
+// Tropa: the VK captcha of the TURN bypass. The core (vkturn, tropa_captcha.go) hands a
 // captcha of the WorkSpace front to the solver installed here; the solver shows it in
 // TropaTurnStatus ("captcha") and waits for TropaTurnSolveCaptcha. With test_captcha the
 // wrapper poses a stand-in captcha at the first okcdn step: a local page on 127.0.0.1 that

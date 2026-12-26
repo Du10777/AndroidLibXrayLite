@@ -140,7 +140,7 @@ type Config struct {
 	// "rtpopus3" (see wraps.go). Only consulted when UseWrapS is true.
 	ObfProfile string
 	// ClientID is the free-turn-proxy Client-ID sent as the first DTLS app
-	// record on every SRTP-WRAP-S stream (server allowlist key; read+ignored
+	// record on every SRTP-WRAP-S stream (server client-list key; read+ignored
 	// unless the server runs -clients-file). Only used when UseWrapS.
 	ClientID string
 
@@ -5159,7 +5159,7 @@ func (p *Proxy) dialDTLS(ctx context.Context, transport net.PacketConn) (net.Con
 	// (captured via Wireshark on a real VK call): c02b, c02f, c00a, c014 are
 	// the four Apple ciphers that pion/dtls v3 actually implements. Goal is to
 	// shift our JA4 fingerprint away from the unique "single cipher" signature
-	// that VK could trivially whitelist against. We don't include Apple's
+	// that VK could trivially single out. We don't include Apple's
 	// TLS 1.3 ciphers (1301/1302/1303), CHACHA20 (cca8/cca9), AES-128-CBC
 	// (c009/c013) or RSA-only (009c/002f/0035) because pion can't fulfil the
 	// handshake if the server picks one. Server picks first compatible match,
@@ -5312,7 +5312,7 @@ func (l *turnLogger) Errorf(format string, args ...interface{}) {
 //   - "use of closed network connection" — pion tried to write to a UDP
 //     socket we'd already closed during teardown.
 //
-// Rather than blacklisting each failure mode, we whitelist on the "error
+// Rather than excluding each failure mode, we accept only the "error
 // response" marker — if the server actually responded with an error, it's
 // a real degradation signal; otherwise it's local-side noise we ignore.
 // This is safe because "No transaction for Refresh error response" is

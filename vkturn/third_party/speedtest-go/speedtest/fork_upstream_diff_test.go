@@ -152,15 +152,15 @@ func firstDifference(want, got string) string {
 	w := strings.Split(want, "\n")
 	g := strings.Split(got, "\n")
 	for i := 0; i < len(w) || i < len(g); i++ {
-		var wl, gl string
+		var wantLine, gotLine string
 		if i < len(w) {
-			wl = w[i]
+			wantLine = w[i]
 		}
 		if i < len(g) {
-			gl = g[i]
+			gotLine = g[i]
 		}
-		if wl != gl {
-			return fmt.Sprintf("  line %d\n    golden: %q\n    tree:   %q", i+1, wl, gl)
+		if wantLine != gotLine {
+			return fmt.Sprintf("  line %d\n    golden: %q\n    tree:   %q", i+1, wantLine, gotLine)
 		}
 	}
 	return "  (no line differs — a trailing-newline difference)"

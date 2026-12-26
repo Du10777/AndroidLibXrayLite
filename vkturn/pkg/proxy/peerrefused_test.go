@@ -14,7 +14,7 @@ import (
 )
 
 // A phone, 2026-11-19: the user's own relay first in the override list (no
-// quota), VK's relays behind it, and the relay started with an allow-list of
+// quota), VK's relays behind it, and the relay started with a list of permitted
 // peers that did not name the server. It accepted every allocation and
 // answered every CreatePermission with an error, in milliseconds. Nobody read
 // that answer: conn 0 was handed slot 0 and that relay five times with the

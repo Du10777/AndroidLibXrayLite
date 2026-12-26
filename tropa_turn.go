@@ -1,6 +1,6 @@
 package libv2ray
 
-// Tropa: the white-list bypass. The VK TURN Proxy core (anton48, Go pkg/proxy) runs inside the
+// Tropa: the TURN bypass. The VK TURN Proxy core (anton48, Go pkg/proxy) runs inside the
 // Tropa core process and relays the WireGuard datagrams of an Xray WireGuard outbound through
 // TURN relays of VK calls to our vk-turn-proxy server. Xray talks to it on a local UDP address.
 //
@@ -36,7 +36,7 @@ type TropaTurnParams struct {
 	Conns              int                 `json:"conns"`                // parallel connections, default 30
 	Listen             string              `json:"listen"`               // local UDP address for the Xray WireGuard outbound, default 127.0.0.1:51820
 	CacheDir           string              `json:"cache_dir"`            // creds-pool.json and workspace-link.json; required
-	UDP                bool                `json:"udp"`                  // UDP to the relays (default TCP: some white lists drop UDP)
+	UDP                bool                `json:"udp"`                  // UDP to the relays (default TCP: some limited networks drop UDP)
 	Relays             []string            `json:"relays"`               // override of the TURN relays, host:port
 	VKHostIPs          map[string][]string `json:"vk_host_ips"`          // pre-resolved VK hosts (name -> IPs), optional
 	BootstrapTimeoutMs int                 `json:"bootstrap_timeout_ms"` // wait for the first live connection, default 120000; the time a captcha waits for its answer is not counted

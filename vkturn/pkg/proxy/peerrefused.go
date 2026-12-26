@@ -11,7 +11,7 @@ import (
 // A relay that REFUSES the permission for our peer.
 //
 // A phone, 2026-11-19: the user's own relay first in the override list, started
-// with an allow-list of peers that did not name the server. The relay accepts
+// with a list of permitted peers that did not name the server. The relay accepts
 // the allocation and answers CreatePermission with an error — in milliseconds.
 // That is an ANSWER, so the relay health (which marks silence) heard nothing;
 // it is no quota and no auth error; and the session never reaches the peer
