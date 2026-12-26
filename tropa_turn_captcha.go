@@ -206,15 +206,20 @@ type tropaTurnBooter interface {
 }
 
 // tropaTurnBootTimeout: no live connection within bootstrap_timeout_ms; stuck is what the
-// last WorkSpace mint failed with, if anything.
+// last WorkSpace mint failed with, if anything; peerSilent — VK allocated relays, but our
+// server answered no handshake through them (proxy.PeerUnanswered).
 type tropaTurnBootTimeout struct {
-	after time.Duration
-	stuck error
+	after      time.Duration
+	stuck      error
+	peerSilent bool
 }
 
 func (e *tropaTurnBootTimeout) Error() string {
 	if e.stuck != nil {
 		return fmt.Sprintf("bootstrap timeout after %s (the last guest join: %s)", e.after, proxy.WorkspaceFailureForLog(e.stuck))
+	}
+	if e.peerSilent {
+		return fmt.Sprintf("bootstrap timeout after %s (the relay is up, the server did not answer the handshake)", e.after)
 	}
 	return fmt.Sprintf("bootstrap timeout after %s", e.after)
 }
@@ -242,7 +247,7 @@ func (s *tropaTurnSession) waitBootstrap(px tropaTurnBooter) error {
 			}
 			last = now
 			if budget <= 0 {
-				return &tropaTurnBootTimeout{after: full, stuck: proxy.LastWorkspaceMintError()}
+				return &tropaTurnBootTimeout{after: full, stuck: proxy.LastWorkspaceMintError(), peerSilent: proxy.PeerUnanswered()}
 			}
 		}
 	}
@@ -253,6 +258,9 @@ func (s *tropaTurnSession) waitBootstrap(px tropaTurnBooter) error {
 func tropaTurnErrKind(err error, where string) string {
 	var bt *tropaTurnBootTimeout
 	if errors.As(err, &bt) && bt.stuck == nil {
+		if bt.peerSilent {
+			return "server"
+		}
 		return "network"
 	}
 	if k := proxy.ErrorKind(err); k != "" {

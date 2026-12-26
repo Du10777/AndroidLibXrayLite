@@ -260,6 +260,12 @@ func TestTurnLastErrorKind(t *testing.T) {
 	if k := tropaTurnErrKind(&tropaTurnBootTimeout{after: time.Second}, "bootstrap"); k != "network" {
 		t.Errorf("a bare bootstrap timeout: %q", k)
 	}
+	if k := tropaTurnErrKind(&tropaTurnBootTimeout{after: time.Second, peerSilent: true}, "bootstrap"); k != "server" {
+		t.Errorf("a bootstrap timeout behind relays our server did not answer: %q", k)
+	}
+	if k := tropaTurnErrKind(&tropaTurnBootTimeout{after: time.Second, stuck: fmt.Errorf("%w", proxy.ErrWorkspaceCaptcha), peerSilent: true}, "bootstrap"); k != "captcha" {
+		t.Errorf("a bootstrap stuck on a captcha, the server silent too: %q", k)
+	}
 	if k := tropaTurnErrKind(&tropaTurnBootTimeout{after: time.Second, stuck: fmt.Errorf("%w", proxy.ErrWorkspaceCaptcha)}, "bootstrap"); k != "captcha" {
 		t.Errorf("a bootstrap stuck on a captcha: %q", k)
 	}

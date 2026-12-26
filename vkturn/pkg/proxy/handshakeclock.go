@@ -101,6 +101,7 @@ func observePeerHandshake(ctx context.Context, timeout time.Duration, snapshotTr
 }
 
 func (p *Proxy) notePeerHandshake(ctx context.Context, connIdx int, generation uint64, relay string, observation handshakeObservation, err error) {
+	tropaNotePeerHandshake(err) // tropa_captcha.go: the kind of a bootstrap timeout
 	// Generation zero denotes a setup without a leased session.
 	if generation == 0 {
 		return

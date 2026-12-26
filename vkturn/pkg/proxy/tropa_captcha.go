@@ -356,8 +356,41 @@ func tropaNoteMint(err error) {
 }
 
 // ResetWorkspaceMintError forgets the last mint's failure: a new session of the
-// wrapper must not take the failure of an earlier one for its own.
-func ResetWorkspaceMintError() { tropaNoteMint(nil) }
+// wrapper must not take the failure of an earlier one for its own. It forgets
+// the peer's handshakes too (PeerUnanswered), for the same reason.
+func ResetWorkspaceMintError() {
+	tropaNoteMint(nil)
+	tropaPeerFails.Store(0)
+	tropaPeerAnswered.Store(false)
+}
+
+// ---- the peer behind an allocated relay ------------------------------------------------------
+
+var (
+	tropaPeerFails    atomic.Int64 // handshakes with the peer that failed behind an allocated relay
+	tropaPeerAnswered atomic.Bool  // the peer has answered a handshake
+)
+
+// tropaNotePeerHandshake keeps how the handshake with the peer (our server) went:
+// it is tried only behind a relay VK has allocated, so its failure is the
+// server's silence, not VK's. A handshake cut by our own stop says nothing.
+func tropaNotePeerHandshake(err error) {
+	if err == nil {
+		tropaPeerAnswered.Store(true)
+		return
+	}
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	tropaPeerFails.Add(1)
+}
+
+// PeerUnanswered: since the last reset VK allocated relays and the handshakes
+// with the peer through them failed, and none succeeded — a bootstrap that
+// timed out so waited for our server, not for VK.
+func PeerUnanswered() bool {
+	return !tropaPeerAnswered.Load() && tropaPeerFails.Load() > 0
+}
 
 // LastWorkspaceMintError is the last WorkSpace mint's failure since its last
 // success (nil if none) — what a bootstrap that timed out was stuck on.

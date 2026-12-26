@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -284,5 +285,36 @@ func TestTropaErrorKind(t *testing.T) {
 		if got := ErrorKind(c.err); got != c.want {
 			t.Errorf("%v: %q, want %q", c.err, got, c.want)
 		}
+	}
+}
+
+// The peer's handshakes behind allocated relays: failures alone make it
+// unanswered; one success, a reset, or only our own cancels do not.
+func TestTropaPeerUnanswered(t *testing.T) {
+	ResetWorkspaceMintError()
+	t.Cleanup(ResetWorkspaceMintError)
+	if PeerUnanswered() {
+		t.Fatal("unanswered with no handshake at all")
+	}
+	tropaNotePeerHandshake(fmt.Errorf("srtp handshake: %w", context.Canceled))
+	if PeerUnanswered() {
+		t.Fatal("our own cancel counted as the server's silence")
+	}
+	tropaNotePeerHandshake(fmt.Errorf("srtp handshake: %w", context.DeadlineExceeded))
+	if !PeerUnanswered() {
+		t.Fatal("a failed handshake did not count")
+	}
+	tropaNotePeerHandshake(nil)
+	if PeerUnanswered() {
+		t.Fatal("unanswered after the server answered")
+	}
+	ResetWorkspaceMintError()
+	tropaNotePeerHandshake(errors.New("dtls: x"))
+	if !PeerUnanswered() {
+		t.Fatal("the reset did not forget the answer")
+	}
+	ResetWorkspaceMintError()
+	if PeerUnanswered() {
+		t.Fatal("the reset did not forget the failures")
 	}
 }
